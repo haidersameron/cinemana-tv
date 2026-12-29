@@ -9,7 +9,7 @@
 #include <string.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.0.0"
+#define CINEMANA_VERSION "1.0.1"
 #endif
 
 static const SDL_Color COL_BG          = {  10,  11,  15, 255 };

@@ -65,4 +65,10 @@ void video_poll_main_thread(void);
 
 void video_get_status(VideoStatus *out);
 
+#ifdef CINEMANA_HOST_TEST
+void video_test_reset_session(int active, VideoState state, double current_sec, double duration_sec);
+void video_test_set_seeking(double target_sec, int64_t guard_offset_ms);
+void video_test_apply_subscribe_json(const char *json);
+#endif
+
 #endif

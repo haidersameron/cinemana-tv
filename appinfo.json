@@ -1,6 +1,6 @@
 {
   "id": "com.cinemana.c",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "vendor": "Cinemana TV",
   "type": "native",
   "main": "cinemana-native",
@@ -9,7 +9,7 @@
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
   "splashBackground": "splash.png",
-  "iconColor": "#0891B2",
+  "iconColor": "#12141C",
   "bgColor": "#0A0C10",
   "resolution": "1920x1080",
   "disableBackHistoryAPI": true,

@@ -686,7 +686,6 @@ int SDL_SetRenderDrawBlendMode(SDL_Renderer *r, SDL_BlendMode b) { (void)r;(void
 int SDL_RenderClear(SDL_Renderer *r) { (void)r; return 0; }
 int text_draw_w(TextEngine *te, const char *u, int x, int y, int px, TextWeight w, SDL_Color c, TextAlign a, int mw, int sh) { (void)te;(void)u;(void)x;(void)y;(void)px;(void)w;(void)c;(void)a;(void)mw;(void)sh; return 0; }
 int text_draw_mid_w(TextEngine *te, const char *u, int x, int cy, int px, TextWeight w, SDL_Color c, TextAlign a, int mw, int sh) { (void)te;(void)u;(void)x;(void)cy;(void)px;(void)w;(void)c;(void)a;(void)mw;(void)sh; return 0; }
-const char *video_state_name(VideoState st) { (void)st; return "IDLE"; }
 #endif
 
 static void test_phase2_player_controls_and_cross_season(void) {
@@ -1050,6 +1049,59 @@ static void test_v100_regression_fixes(void) {
     printf("  PASS: v1.0.0 stream scoring, season bounds, 4-byte fuzzy/truncation, and subtitle tag/ts regression tests\n");
 }
 
+static void test_v101_webos_luna_subscribe_and_seek(void) {
+    VideoStatus st;
+
+    /* 1. sourceInfo direct duration AND nested programInfo[0].duration */
+    video_test_reset_session(1, VIDEO_STATE_LOADING, 0.0, 0.0);
+    video_test_apply_subscribe_json("{\"sourceInfo\":{\"duration\":3311000}}");
+    video_get_status(&st);
+    assert(st.duration_sec == 3311.0);
+
+    video_test_reset_session(1, VIDEO_STATE_LOADING, 0.0, 0.0);
+    video_test_apply_subscribe_json("{\"sourceInfo\":{\"numPrograms\":1,\"programInfo\":[{\"duration\":4200000}]}}");
+    video_get_status(&st);
+    assert(st.duration_sec == 4200.0);
+
+    /* 2. Nested AND flat currentTime payloads */
+    video_test_apply_subscribe_json("{\"currentTime\":{\"currentTime\":578000}}");
+    video_get_status(&st);
+    assert(st.current_sec == 578.0);
+
+    video_test_apply_subscribe_json("{\"currentTime\":612000}");
+    video_get_status(&st);
+    assert(st.current_sec == 612.0);
+
+    /* 3. videoInfo width/height */
+    video_test_apply_subscribe_json("{\"videoInfo\":{\"width\":1920,\"height\":1080}}");
+    video_get_status(&st);
+    assert(st.video_w == 1920 && st.video_h == 1080);
+
+    /* 4. {"seekDone":{}} clears VIDEO_STATE_SEEKING cleanly */
+    video_test_reset_session(1, VIDEO_STATE_PLAYING, 100.0, 3311.0);
+    video_test_set_seeking(500.0, 2000);
+    video_get_status(&st);
+    assert(st.state == VIDEO_STATE_SEEKING);
+    video_test_apply_subscribe_json("{\"seekDone\":{}}");
+    video_get_status(&st);
+    assert(st.state == VIDEO_STATE_PLAYING && st.playing == 1);
+
+    /* 5. {"playing":{}} clears VIDEO_STATE_SEEKING even if seekDone was missed */
+    video_test_reset_session(1, VIDEO_STATE_PLAYING, 100.0, 3311.0);
+    video_test_set_seeking(800.0, 2000);
+    video_test_apply_subscribe_json("{\"playing\":{}}");
+    video_get_status(&st);
+    assert(st.state == VIDEO_STATE_PLAYING && st.playing == 1);
+
+    /* 6. Expired seek guard auto-clears VIDEO_STATE_SEEKING even with no seekDone/playing */
+    video_test_reset_session(1, VIDEO_STATE_PLAYING, 100.0, 3311.0);
+    video_test_set_seeking(900.0, -10);
+    video_get_status(&st);
+    assert(st.state == VIDEO_STATE_PLAYING && st.playing == 1);
+
+    printf("  PASS: v1.0.1 webOS Luna nested JSON (sourceInfo/programInfo/currentTime) and seekDone/playing recovery\n");
+}
+
 int main(void) {
     printf("Running native C unit tests (ASan + UBSan)...\n");
     test_arabic_shaping();
@@ -1069,6 +1121,7 @@ int main(void) {
     test_v046_hardening_and_edge_cases();
     test_v046_player_and_stream_hardening();
     test_v100_regression_fixes();
+    test_v101_webos_luna_subscribe_and_seek();
     printf("All native C unit tests passed cleanly.\n");
     return 0;
 }

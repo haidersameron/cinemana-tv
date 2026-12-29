@@ -29,7 +29,7 @@
 #include <unistd.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.0.0"
+#define CINEMANA_VERSION "1.0.1"
 #endif
 
 #define APP_ID_STR "com.cinemana.c"
@@ -2424,6 +2424,8 @@ int main(int argc, char *argv[]) {
     int next_ep_auto_fired = 0;
     int seek_accum_sec = 0;
     int64_t seek_accum_until_ms = 0;
+    int timeline_scrubbing = 0;
+    double scrub_target_sec = 0.0;
     double cur_play_rate = 1.0;
     unsigned last_play_rate_err_seq = 0;
     int drawer_season_idx = 0;
@@ -2531,6 +2533,7 @@ int main(int argc, char *argv[]) {
                                                 ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST))) {
                 if (!g_app_background) {
                     g_app_background = 1;
+                    timeline_scrubbing = 0;
                     if (mode_player) {
                         save_active_progress_meta(playing_id, playing_title, playing_poster, playing_year, playing_kind);
                         video_pause_for_background();
@@ -2717,7 +2720,14 @@ int main(int argc, char *argv[]) {
                 cursor_visible = 1;
                 if (mode_player) {
                     osd_until_ms = now_ms + PUI_OSD_TIMEOUT_MS;
-                    if (pui_popup != PUI_POPUP_NONE) {
+                    if (timeline_scrubbing && !player_has_err && pui_popup == PUI_POPUP_NONE && vst_ev.duration_sec > 5.0) {
+                        pui_zone = PUI_ZONE_TIMELINE;
+                        SDL_Rect tlr = pui_timeline_hit_rect();
+                        double ratio = (tlr.w > 0) ? ((double)(ev.motion.x - tlr.x) / (double)tlr.w) : 0.0;
+                        if (ratio < 0.0) ratio = 0.0;
+                        if (ratio > 1.0) ratio = 1.0;
+                        scrub_target_sec = ratio * vst_ev.duration_sec;
+                    } else if (pui_popup != PUI_POPUP_NONE) {
                         int phit = pui_hit_test_popup(&pui_hit, ev.motion.x, ev.motion.y);
                         if (phit >= 0) pui_popup_sel = phit;
                     } else {
@@ -2892,11 +2902,15 @@ int main(int argc, char *argv[]) {
                             activate_tool = thit;
                         } else if (point_in_rect(ev.button.x, ev.button.y, pui_timeline_hit_rect())) {
                             pui_zone = PUI_ZONE_TIMELINE;
-                            if (vst_ev.duration_sec > 5.0) {
-                                double ratio = (double)(ev.button.x - 96) / 1728.0;
+                            osd_until_ms = now_ms + PUI_OSD_TIMEOUT_MS;
+                            if (!player_has_err && pui_popup == PUI_POPUP_NONE && vst_ev.duration_sec > 5.0) {
+                                SDL_Rect tlr = pui_timeline_hit_rect();
+                                double ratio = (tlr.w > 0) ? ((double)(ev.button.x - tlr.x) / (double)tlr.w) : 0.0;
                                 if (ratio < 0.0) ratio = 0.0;
                                 if (ratio > 1.0) ratio = 1.0;
-                                video_seek_absolute(ratio * vst_ev.duration_sec);
+                                timeline_scrubbing = 1;
+                                scrub_target_sec = ratio * vst_ev.duration_sec;
+                                video_seek_absolute(scrub_target_sec);
                             }
                         } else if (!cursor_visible && osd_is_open) {
                             if (pui_zone == PUI_ZONE_TOP) want_exit_player = 1;
@@ -3095,6 +3109,20 @@ int main(int argc, char *argv[]) {
                                 toast_until_ms = now_ms + 2400;
                             }
                         }
+                    }
+                }
+            } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
+                if (mode_player && timeline_scrubbing) {
+                    timeline_scrubbing = 0;
+                    if (!player_has_err && pui_popup == PUI_POPUP_NONE && vst_ev.duration_sec > 5.0) {
+                        SDL_Rect tlr = pui_timeline_hit_rect();
+                        double ratio = (tlr.w > 0) ? ((double)(ev.button.x - tlr.x) / (double)tlr.w) : 0.0;
+                        if (ratio < 0.0) ratio = 0.0;
+                        if (ratio > 1.0) ratio = 1.0;
+                        scrub_target_sec = ratio * vst_ev.duration_sec;
+                        osd_until_ms = now_ms + PUI_OSD_TIMEOUT_MS;
+                        pui_zone = PUI_ZONE_TIMELINE;
+                        video_seek_absolute(scrub_target_sec);
                     }
                 }
             } else if (ev.type == SDL_KEYDOWN) {
@@ -3686,6 +3714,7 @@ int main(int argc, char *argv[]) {
                 next_ep_auto_fired = 0;
                 seek_accum_sec = 0;
                 seek_accum_until_ms = 0;
+                timeline_scrubbing = 0;
                 cur_play_rate = 1.0;
                 auto_recover_attempts = 0;
                 stable_playing_since_ms = 0;
@@ -4154,6 +4183,7 @@ int main(int argc, char *argv[]) {
             }
 
             if (mode_player && want_switch_ep && switch_ep_target.id[0]) {
+                timeline_scrubbing = 0;
                 pending_play_item = switch_ep_target;
                 pending_start_play = 1;
             }
@@ -4590,7 +4620,7 @@ int main(int argc, char *argv[]) {
 
             int show_osd = (now_ms < osd_until_ms) || sf_ren || vst.paused ||
                            vst.has_error || sfail_ren || !vst.playing ||
-                           (pui_popup != PUI_POPUP_NONE);
+                           (pui_popup != PUI_POPUP_NONE) || timeline_scrubbing;
 
             int ren_show_next_ep = playing_is_series_ep && ren_cfg.auto_play_next_episode &&
                                    ren_has_next_ep && !next_ep_cancelled && !vst.paused &&
@@ -4633,6 +4663,10 @@ int main(int argc, char *argv[]) {
 
             subs_render(&g_subs, ren, te, vst.current_sec, show_osd);
 
+            if (vst.state == VIDEO_STATE_ERROR || vst.has_error || sfail_ren || pui_popup != PUI_POPUP_NONE) {
+                timeline_scrubbing = 0;
+            }
+
             PlayerUiModel ui;
             memset(&ui, 0, sizeof(ui));
             ui.title = playing_title;
@@ -4640,6 +4674,9 @@ int main(int argc, char *argv[]) {
             ui.quality_label = playing_quality;
             ui.sub_label = playing_sub_lbl;
             ui.vst = vst;
+            if (timeline_scrubbing && vst.duration_sec > 5.0) {
+                ui.vst.current_sec = scrub_target_sec;
+            }
             ui.stream_fetching = sf_ren;
             ui.stream_failed = sfail_ren;
             ui.stream_err = serr_ren;

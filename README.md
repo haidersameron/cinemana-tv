@@ -12,14 +12,15 @@ https://haidersameron.github.io/cinemana-tv/apps.json
 
 - **معرّف التطبيق (App ID):** `com.cinemana.c`
 - **الاسم على التلفزيون:** `Cinemana C`
-- **التحميل المباشر (GitHub Pages):** https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.0.0_arm.ipk
-- **التحميل المباشر (GitHub Raw):** https://github.com/haidersameron/cinemana-tv/raw/main/releases/Cinemana-C-1.0.0_arm.ipk
+- **التحميل المباشر (GitHub Pages):** https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.0.1_arm.ipk
+- **التحميل المباشر (GitHub Raw):** https://github.com/haidersameron/cinemana-tv/raw/main/releases/Cinemana-C-1.0.1_arm.ipk
 
 ## الإصدارات (Releases)
 
 | الإصدار | الملف | أبرز المميزات |
 | :--- | :--- | :--- |
-| **Cinemana C 1.0.0** (الأحدث) | [`Cinemana-C-1.0.0_arm.ipk`](releases/Cinemana-C-1.0.0_arm.ipk) | الإصدار النهائي المستقر (`com.cinemana.c`): إصلاح تقييم الدقات غير القياسية (`360p`/`540p`/`1440p`) وفحص حدود فهرس المواسم، حماية `uMediaServer` من تجمّد التقديم المتسارع وتمرير تحديث نافذة الفيديو للخيط الرئيسي مع قفل `g_bus_lock`، حماية `http.c` من سباق الإغلاق وتقييد بروتوكولات إعادة التوجيه بـ HTTP/HTTPS، منع قنابل فك ضغط البوسترات وإلغاء polling عبر `pthread_cond_t`، دعم الإيموجي رباعي البايت في البحث والاقتطاع الآمن لـ UTF-8، فحص أوسع لوسوم الترجمة ودعم التوقيت بدون ميلي ثانية، تسريع رسم النصوص العربية بالكاش قبل التشبيك وظل قابل للفصل (2-pass)، وطرد LRU لكاش الأشكال الدائرية. |
+| **Cinemana C 1.0.1** (الأحدث) | [`Cinemana-C-1.0.1_arm.ipk`](releases/Cinemana-C-1.0.1_arm.ipk) | إصلاح النقر على شريط التقدم + إضافة السحب السلس (`Drag Scrubbing`) بالماجك ريموت: إصلاح قراءة مدة الفيديو المتداخلة في webOS Luna (`sourceInfo.programInfo[0].duration`) وفحص وجود مفاتيح الأحداث (`{"seekDone":{}}`/`{"playing":{}}`) مع منع تجمّد `VIDEO_STATE_SEEKING` وسجل تشخيصي للتقديم، وحساب نسبة التقديم من `pui_timeline_hit_rect()` مع معاينة فورية للوقت أثناء السحب وتثبيته عند الإفلات. |
+| **Cinemana C 1.0.0** | [`Cinemana-C-1.0.0_arm.ipk`](releases/Cinemana-C-1.0.0_arm.ipk) | الإصدار النهائي المستقر (`com.cinemana.c`): إصلاح تقييم الدقات غير القياسية (`360p`/`540p`/`1440p`) وفحص حدود فهرس المواسم، حماية `uMediaServer` من تجمّد التقديم المتسارع وتمرير تحديث نافذة الفيديو للخيط الرئيسي مع قفل `g_bus_lock`، حماية `http.c` من سباق الإغلاق وتقييد بروتوكولات إعادة التوجيه بـ HTTP/HTTPS، منع قنابل فك ضغط البوسترات وإلغاء polling عبر `pthread_cond_t`، دعم الإيموجي رباعي البايت في البحث والاقتطاع الآمن لـ UTF-8، فحص أوسع لوسوم الترجمة ودعم التوقيت بدون ميلي ثانية، تسريع رسم النصوص العربية بالكاش قبل التشبيك وظل قابل للفصل (2-pass)، وطرد LRU لكاش الأشكال الدائرية. |
 
 ## هيكل المشروع
 

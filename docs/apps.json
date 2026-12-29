@@ -8,7 +8,7 @@
   "packages": [
     {
       "id": "com.cinemana.c",
-      "title": "Cinemana C 1.0.0",
+      "title": "Cinemana C 1.0.1",
       "iconUri": "https://haidersameron.github.io/cinemana-tv/largeIcon.png",
       "manifestUrl": "https://haidersameron.github.io/cinemana-tv/com.cinemana.c.manifest.json",
       "shortDescription": "Native C/SDL2 client for Shabakaty Cinemana on LG webOS 5.6 with hardware playback and Arabic RTL subtitles.",
@@ -16,16 +16,16 @@
       "category": "entertainment",
       "manifest": {
         "id": "com.cinemana.c",
-        "version": "1.0.0",
+        "version": "1.0.1",
         "type": "native",
-        "title": "Cinemana C 1.0.0",
+        "title": "Cinemana C 1.0.1",
         "appDescription": "Native C/SDL2 client for Shabakaty Cinemana on LG webOS 5.6 with hardware playback and Arabic RTL subtitles.",
         "iconUri": "https://haidersameron.github.io/cinemana-tv/largeIcon.png",
         "sourceUrl": "https://github.com/haidersameron/cinemana-tv",
         "rootRequired": false,
-        "ipkUrl": "https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.0.0_arm.ipk",
+        "ipkUrl": "https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.0.1_arm.ipk",
         "ipkHash": {
-          "sha256": "978743a2e9fd41e96510bd5fd70c9f33cca3cc8e25c3f93d39c6405c29068dd1"
+          "sha256": "7937556b3395578004d20feecb06700e243c895b8c868155118ebfe0aeb83693"
         }
       }
     }
