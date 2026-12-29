@@ -38,6 +38,7 @@ echo "==> Cross-compiling Cinemana C v${APP_VER} for LG webOS 5.6 (ARMv7 softfp)
   "$ROOT_DIR/src/subtitles.c" \
   "$ROOT_DIR/src/player_ui.c" \
   "$ROOT_DIR/src/home_ui.c" \
+  "$ROOT_DIR/src/ui_fx.c" \
   "$ROOT_DIR/src/catalog.c" \
   "$ROOT_DIR/src/search_fuzzy.c" \
   "$ROOT_DIR/src/video_webos.c" \

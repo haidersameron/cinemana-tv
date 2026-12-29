@@ -248,20 +248,25 @@ static void test_continue_watching_and_fuzzy_search(void) {
     utf8_pop_char(u8);
     assert(strcmp(u8, "أحم") == 0);
 
-    /* 3. Collapsible 3-item Sidebar & Search/Settings UI geometry */
-    assert(hui_sidebar_width(0.0f) == 104);
-    assert(hui_sidebar_width(1.0f) == 320);
-    assert(hui_hit_test_sidebar(40, 320, 0.0f) == 0); /* Home */
-    assert(hui_hit_test_sidebar(40, 424, 0.0f) == 1); /* Search */
-    assert(hui_hit_test_sidebar(40, 528, 0.0f) == 2); /* Settings */
-    assert(hui_hit_test_sidebar(40, 632, 0.0f) == -1);
-    assert(hui_hit_test_sidebar(200, 320, 0.0f) == -1);
-    assert(hui_hit_test_sidebar(200, 320, 1.0f) == 0);
+    /* 3. 3-Capsule Floating Glass Top Bar & Search/Settings UI geometry */
+    assert(hui_sidebar_width(0.0f) == 0);
+    SDL_Rect r_home = hui_sidebar_item_rect(0, 0.0f);
+    SDL_Rect r_srch = hui_sidebar_item_rect(1, 0.0f);
+    SDL_Rect r_set  = hui_sidebar_item_rect(2, 0.0f);
+    SDL_Rect r_brand = hui_topbar_brand_rect();
+    /* RTL order: Brand (top-right) > Home (center-right) > Search (center-left) > Settings (top-left) */
+    assert(r_brand.x > r_home.x && r_home.x > r_srch.x && r_srch.x > r_set.x);
+    assert(r_set.x == 48 && r_set.w == 68 && r_set.h == 68);
+    assert(hui_hit_test_sidebar(r_home.x + 20, r_home.y + 20, 0.0f) == 0); /* Home */
+    assert(hui_hit_test_sidebar(r_srch.x + 20, r_srch.y + 20, 0.0f) == 1); /* Search */
+    assert(hui_hit_test_sidebar(r_set.x + 20,  r_set.y + 20,  0.0f) == 2); /* Settings */
+    assert(hui_hit_test_sidebar(r_brand.x + 20, r_brand.y + 20, 0.0f) == -1); /* Logo is non-focusable */
+    assert(hui_hit_test_topbar_brand(r_brand.x + 20, r_brand.y + 20) == 1);
     assert(hui_search_filter_rect(0).h == 72);
     assert(hui_settings_row_rect(0).h == 80);
     assert(hui_retry_btn_rect().w == 360 && hui_retry_btn_rect().h == 80);
 
-    printf("  PASS: Continue Watching (10 MRU), Arabic/English fuzzy search, and 3-item Sidebar UI\n");
+    printf("  PASS: Continue Watching (10 MRU), Arabic/English fuzzy search, and 3-capsule Floating Glass Top Bar\n");
 }
 
 static void test_growable_catalog_and_seasons(void) {
@@ -660,12 +665,19 @@ static void test_phase3_discovery_and_nav(void) {
     HuiModel hm;
     memset(&hm, 0, sizeof(hm));
     hm.home_row_count = 1;
+    hm.home_stage_row = 0;
     hm.home_rows[0].count = 1;
     hm.home_rows[0].has_more = 1;
+    hm.home_row_uk[0] = 1.0f;
+    hm.home_row_fc[0] = 0.0f;
     int hr = -1, hc_idx = -1;
-    /* Card 1 is the "Show More" card at x = 144 + (244 + 30) = 418, y = 44 + 456 + 34 + 52 = 586 */
-    assert(hui_hit_test_home_row_card(&hm, 460, 620, &hr, &hc_idx) == 1);
-    assert(hr == 1 && hc_idx == 1);
+    /* In Unfold RTL stage row 0: card 0 is 1180x360 at right edge (692..1872), card 1 ("Show More") is 240x360 to its left (430..670), y = 170..530 */
+    SDL_Rect c0 = hui_unfold_card_rect(&hm, 0, 0);
+    SDL_Rect c1 = hui_unfold_card_rect(&hm, 0, 1);
+    assert(c0.w == UF_UW && c0.h == UF_SH);
+    assert(c1.w == UF_SW && c1.h == UF_SH && c1.x < c0.x);
+    assert(hui_hit_test_home_row_card(&hm, c1.x + 20, c1.y + 40, &hr, &hc_idx) == 1);
+    assert(hr == 0 && hc_idx == 1);
 
     printf("  PASS: Phase 3 recommendations, collections, Statuspage, NavStack (depth 8), and UI geometry\n");
 }
@@ -1102,6 +1114,149 @@ static void test_v101_webos_luna_subscribe_and_seek(void) {
     printf("  PASS: v1.0.1 webOS Luna nested JSON (sourceInfo/programInfo/currentTime) and seekDone/playing recovery\n");
 }
 
+#include "../src/ui_fx.h"
+
+static void fill_solid_rgba(unsigned char *buf, int w, int h,
+                            unsigned char r, unsigned char g, unsigned char b) {
+    for (int i = 0; i < w * h; i++) {
+        buf[i * 4 + 0] = r;
+        buf[i * 4 + 1] = g;
+        buf[i * 4 + 2] = b;
+        buf[i * 4 + 3] = 255;
+    }
+}
+
+static void test_origin_ui_fx_and_unfold(void) {
+    /* 1. ui_palette_from_rgba() extracts expected hue for solid red / blue / gold buffers */
+    const int pw = 64, ph = 64;
+    unsigned char *buf = (unsigned char *)malloc((size_t)pw * (size_t)ph * 4);
+    assert(buf != NULL);
+
+    fill_solid_rgba(buf, pw, ph, 230, 30, 30); /* Red */
+    uint32_t c_red = ui_palette_from_rgba(buf, pw, ph);
+    int rr = (int)((c_red >> 16) & 0xFFu), rg = (int)((c_red >> 8) & 0xFFu), rb = (int)(c_red & 0xFFu);
+    assert(rr > rg + 60 && rr > rb + 60);
+
+    fill_solid_rgba(buf, pw, ph, 28, 70, 235); /* Blue */
+    uint32_t c_blue = ui_palette_from_rgba(buf, pw, ph);
+    int br = (int)((c_blue >> 16) & 0xFFu), bg = (int)((c_blue >> 8) & 0xFFu), bb = (int)(c_blue & 0xFFu);
+    assert(bb > br + 60 && bb > bg + 40);
+
+    fill_solid_rgba(buf, pw, ph, 235, 190, 24); /* Gold */
+    uint32_t c_gold = ui_palette_from_rgba(buf, pw, ph);
+    int gr = (int)((c_gold >> 16) & 0xFFu), gg = (int)((c_gold >> 8) & 0xFFu), gb = (int)(c_gold & 0xFFu);
+    assert(gr > gb + 60 && gg > gb + 40 && gr >= gg);
+
+    /* Fallback on pure black or NULL */
+    fill_solid_rgba(buf, pw, ph, 2, 2, 2);
+    assert(ui_palette_from_rgba(buf, pw, ph) == UI_ACCENT_FALLBACK_RGB);
+    assert(ui_palette_from_rgba(NULL, 0, 0) == UI_ACCENT_FALLBACK_RGB);
+
+    /* 2. ui_fx_make_frost_rgba() produces valid blurred 96x54 output without OOB/ASan errors */
+    for (int y = 0; y < ph; y++) {
+        for (int x = 0; x < pw; x++) {
+            unsigned char *p = buf + ((size_t)y * (size_t)pw + (size_t)x) * 4;
+            p[0] = (x < pw / 2) ? 240 : 20;
+            p[1] = (y < ph / 2) ? 180 : 40;
+            p[2] = 100;
+            p[3] = 255;
+        }
+    }
+    unsigned char *frost = ui_fx_make_frost_rgba(buf, pw, ph);
+    assert(frost != NULL);
+    /* Verify center pixel blends left (240) and right (20) smoothly due to 2-pass box blur */
+    const unsigned char *mid_px = frost + ((size_t)(UI_FROST_H / 2) * (size_t)UI_FROST_W + (size_t)(UI_FROST_W / 2)) * 4;
+    assert(mid_px[0] > 60 && mid_px[0] < 200);
+    assert(mid_px[3] == 255);
+    free(frost);
+
+    /* Tiny 1x1 edge-case input must not OOB */
+    unsigned char one[4] = { 120, 80, 200, 255 };
+    unsigned char *frost1 = ui_fx_make_frost_rgba(one, 1, 1);
+    assert(frost1 != NULL && frost1[0] == 120 && frost1[1] == 80 && frost1[2] == 200 && frost1[3] == 255);
+    free(frost1);
+    free(buf);
+
+    /* 3. UiTween reaches exact targets under UI_EASE_EMPH and UI_EASE_ROW (+ adaptive rapid-press switch) */
+    UiTween tw;
+    ui_tween_set(&tw, 0.0f);
+    ui_tween_to(&tw, 100.0f, 0.41f, UI_EASE_EMPH);
+    assert(tw.on == 1 && tw.ease == UI_EASE_EMPH);
+    for (int i = 0; i < 60; i++) ui_tween_tick(&tw, 0.016f);
+    assert(tw.on == 0 && fabsf(tw.v - 100.0f) < 1e-5f);
+
+    ui_tween_to(&tw, 250.0f, 0.28f, UI_EASE_ROW);
+    assert(tw.on == 1 && tw.ease == UI_EASE_ROW);
+    ui_tween_tick(&tw, 0.05f);
+    assert(tw.on == 1 && tw.v > 100.0f && tw.v < 250.0f);
+    /* Mid-flight interruption switches to UI_EASE_OUT for rapid-press fluidity */
+    ui_tween_to(&tw, 400.0f, 0.28f, UI_EASE_ROW);
+    assert(tw.on == 1 && tw.ease == UI_EASE_OUT);
+    for (int i = 0; i < 60; i++) ui_tween_tick(&tw, 0.016f);
+    assert(tw.on == 0 && fabsf(tw.v - 400.0f) < 1e-5f);
+
+    /* 4. Zero-jitter invariant: u(k) + u(k+1) == 1.0f for any fc.v in [k, k+1] when uk.v == 1.0f */
+    for (int k = 0; k < 5; k++) {
+        for (int step = 0; step <= 20; step++) {
+            float fc = (float)k + (float)step / 20.0f;
+            float uk = ui_unfold_open_factor(k, fc, 1.0f);
+            float uk1 = ui_unfold_open_factor(k + 1, fc, 1.0f);
+            assert(fabsf((uk + uk1) - 1.0f) < 1e-5f);
+            if (k > 0) assert(ui_unfold_open_factor(k - 1, fc, 1.0f) == 0.0f);
+            assert(ui_unfold_open_factor(k + 2, fc, 1.0f) == 0.0f);
+        }
+    }
+    /* Verify neighbor card 3 stays at exact same X across transition fc: 0.0 -> 1.0 (zero jitter) */
+    HuiModel um;
+    memset(&um, 0, sizeof(um));
+    um.home_row_count = 1;
+    um.home_stage_row = 0;
+    um.home_rows[0].count = 6;
+    um.home_row_uk[0] = 1.0f;
+    um.home_row_fc[0] = 0.0f;
+    SDL_Rect n3_start = hui_unfold_card_rect(&um, 0, 3);
+    um.home_row_fc[0] = 0.37f;
+    SDL_Rect n3_mid = hui_unfold_card_rect(&um, 0, 3);
+    um.home_row_fc[0] = 1.0f;
+    SDL_Rect n3_end = hui_unfold_card_rect(&um, 0, 3);
+    assert(n3_start.x == n3_mid.x && n3_mid.x == n3_end.x);
+
+    /* 5. Pointer tremor filter: blocks jitter within 350ms / < 32px, wakes at >= 32px */
+    UiPtr ptr;
+    ui_ptr_init(&ptr);
+    ui_ptr_on_arrow_key(&ptr, 1000);
+    assert(ptr.active == 0);
+    /* Motion inside 350ms window is blocked even if large */
+    assert(ui_ptr_on_motion(&ptr, 500, 500, 1200, 0) == 0);
+    assert(ptr.active == 0);
+    /* First motion after 350ms sets anchor and still stays blocked */
+    assert(ui_ptr_on_motion(&ptr, 500, 500, 1360, 0) == 0);
+    /* Tremor < 32px from anchor stays blocked */
+    assert(ui_ptr_on_motion(&ptr, 520, 510, 1400, 0) == 0);
+    assert(ptr.active == 0);
+    /* Genuine travel >= 32px wakes pointer mode */
+    assert(ui_ptr_on_motion(&ptr, 535, 500, 1420, 0) == 1);
+    assert(ptr.active == 1);
+    /* Click / OK dedupe within 150ms */
+    assert(ui_ptr_dedupe_event(&ptr, 1, 2000) == 1);
+    assert(ui_ptr_dedupe_event(&ptr, 0, 2080) == 0);
+    assert(ui_ptr_dedupe_event(&ptr, 0, 2200) == 1);
+    /* Timeline click marks last_btn_ms directly and still blocks paired OK within 150ms */
+    ptr.last_btn_ms = 2500;
+    ptr.last_ok_ms = 0;
+    assert(ui_ptr_dedupe_event(&ptr, 0, 2580) == 0);
+    assert(ui_ptr_dedupe_event(&ptr, 0, 2660) == 1);
+    /* Wheel rate limit (70ms) */
+    assert(ui_ptr_wheel_allow(&ptr, 3000) == 1);
+    assert(ui_ptr_wheel_allow(&ptr, 3040) == 0);
+    assert(ui_ptr_wheel_allow(&ptr, 3080) == 1);
+    /* Player exception never suppresses motion even right after arrow key */
+    ui_ptr_on_arrow_key(&ptr, 4000);
+    assert(ui_ptr_on_motion(&ptr, 200, 880, 4050, 1) == 1);
+
+    printf("  PASS: Origin ui_fx (HSL palette, 96x54 frost blur, UiTween curves, Unfold zero-jitter, UiPtr tremor filter)\n");
+}
+
 int main(void) {
     printf("Running native C unit tests (ASan + UBSan)...\n");
     test_arabic_shaping();
@@ -1122,6 +1277,7 @@ int main(void) {
     test_v046_player_and_stream_hardening();
     test_v100_regression_fixes();
     test_v101_webos_luna_subscribe_and_seek();
+    test_origin_ui_fx_and_unfold();
     printf("All native C unit tests passed cleanly.\n");
     return 0;
 }

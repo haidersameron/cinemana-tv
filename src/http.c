@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.0.1"
+#define CINEMANA_VERSION "1.1.0"
 #endif
 
 /* Minimal libcurl ABI constants (stable across libcurl.so.4 and libcurl.so.5) */

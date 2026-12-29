@@ -3,7 +3,9 @@
 
 #include "catalog.h"
 #include "text.h"
+#include "ui_fx.h"
 #include <SDL2/SDL.h>
+#include <stdint.h>
 
 #define HUI_SIDEBAR_COUNT 3
 
@@ -27,11 +29,15 @@ typedef struct {
     const char *title;
     const char *year;
     const char *stars;
-    int kind;             /* 1=movie, 2=series, 3=collection */
+    int kind;                /* 1=movie, 2=series, 3=collection */
     int season_num;
     int episode_num;
-    int progress_percent; /* 0..99 */
+    int progress_percent;    /* 0..99 */
     SDL_Texture *tex;
+    SDL_Texture *frost_tex;  /* 96x54 blurred frosted texture */
+    uint32_t accent_rgb;     /* dominant color 0xRRGGBB (0 -> fallback) */
+    const char *story;       /* optional lazy-fetched short synopsis */
+    int duration_min;        /* optional duration in minutes */
 } HuiCardView;
 
 typedef struct {
@@ -39,29 +45,58 @@ typedef struct {
     const HuiCardView *items;
     int count;
     int show_progress;
-    int has_more;         /* 1 -> renders focusable "عرض المزيد" card at index count */
+    int has_more;            /* 1 -> renders focusable "عرض المزيد" card at index count */
 } HuiRowView;
 
-#define HUI_MAX_HOME_ROWS (MAX_HOME_GROUPS + 3) /* CW + dynamic groups + Franchises */
+#define HUI_MAX_HOME_ROWS (MAX_HOME_GROUPS + 3) /* CW + Featured + dynamic groups + Franchises */
+
+/* Unfold Home Screen constants */
+#define UF_CLIP_TOP   104
+#define UF_STAGE_Y    170
+#define UF_CW         150
+#define UF_CH         225
+#define UF_CGAP       16
+#define UF_SW         240
+#define UF_SH         360
+#define UF_SGAP       22
+#define UF_UW         1180
+#define UF_UH         360
+#define UF_T_ROW      0.41f
+#define UF_T_COL      0.33f
+#define UF_DIM        0.40f
 
 typedef struct {
-    /* Sidebar (3 items: Home, Search, Settings) */
+    /* 3-Capsule Floating Glass Top Bar (0=Home, 1=Search, 2=Settings) */
     HuiScreen active_screen;
     int sidebar_focused;
-    int sidebar_sel;        /* 0..2 */
-    float sidebar_expand;   /* 0.0 (104px icons-only) .. 1.0 (320px expanded) */
+    int sidebar_sel;          /* 0..2 */
+    float sidebar_expand;     /* legacy field kept for compatibility */
+    float topbar_pill_x;      /* gliding focus pill X in center capsule */
+    float topbar_pill_sx;     /* velocity stretch X */
+    float topbar_pill_sy;     /* velocity stretch Y */
+    float topbar_nudge_x;     /* edge-bounce X */
+    float topbar_nudge_y;     /* edge-bounce Y */
+    float topbar_squish;      /* edge-bounce capsule squish 0..1 */
+    float topbar_settings_k;  /* 0..1 focus/active scale factor for Settings icon */
 
-    /* Home Screen: Hero + dynamic horizontal rows */
-    const HuiCardView *hero_items;
-    int hero_count;
-    int hero_slide_idx;
+    /* Ambient palette glow */
+    UiAmbient ambient;
 
+    /* Home Screen: Unfold Expand-in-Place Carousel (0-indexed rows) */
     HuiRowView home_rows[HUI_MAX_HOME_ROWS];
-    int home_row_count;     /* number of horizontal rows below Hero */
-    int home_focus_row;     /* 0 = Hero, 1..home_row_count = horizontal rows */
-    int home_col[HUI_MAX_HOME_ROWS + 1];
-    float home_row_scroll[HUI_MAX_HOME_ROWS + 1];
+    int home_row_count;
+    int home_stage_row;       /* active stage row pinned at top stage (0..home_row_count-1) */
+    int home_focus_row;       /* logical focused row */
+    int home_ptr_hold;        /* 1 when Magic Remote hovers a compact row without jumping */
+    int home_ptr_row;         /* hovered compact row */
+    int home_ptr_col;         /* hovered compact column */
+    int home_col[HUI_MAX_HOME_ROWS];
+    float home_row_uk[HUI_MAX_HOME_ROWS];     /* 0..1 row open factor */
+    float home_row_fc[HUI_MAX_HOME_ROWS];     /* floating column index */
+    float home_row_scroll[HUI_MAX_HOME_ROWS]; /* smooth horizontal scroll X */
     float home_scroll_y;
+    float home_nudge_x;
+    float home_nudge_y;
     int home_loading;
     int home_failed;
     const char *home_error;
@@ -76,14 +111,14 @@ typedef struct {
     int grid_has_more;
     int grid_failed;
     const char *grid_error;
-    int grid_show_back;     /* 1 for HUI_SCREEN_COLLECTION_GRID */
+    int grid_show_back;       /* 1 for HUI_SCREEN_COLLECTION_GRID */
 
     /* Search Screen */
     const char *search_query;
     const char *search_editing;
     int search_ime_active;
     HuiSearchFilter search_filter;
-    int search_zone;        /* 0=input/clear, 1=filter pills, 2=results grid */
+    int search_zone;          /* 0=input/clear, 1=filter pills, 2=results grid */
     int search_sub_col;
     int search_sel_idx;
     float search_scroll_y;
@@ -120,7 +155,7 @@ typedef struct {
     int sd_rec_sel;
     float sd_rec_scroll_x;
     int sd_rec_loading;
-    int sd_zone;            /* 0=Back, 1=Play CTA, 2=Staff chips, 3=Seasons, 4=Episodes, 5=Recs */
+    int sd_zone;              /* 0=Back, 1=Play CTA, 2=Staff chips, 3=Seasons, 4=Episodes, 5=Recs */
     int sd_ep_sel;
     float sd_scroll_y;
     int sd_loading;
@@ -128,8 +163,8 @@ typedef struct {
     const char *sd_error;
 
     /* Settings Screen */
-    int settings_sel;       /* 0..3 */
-    int sub_size_level;     /* 0=48, 1=60, 2=72 */
+    int settings_sel;         /* 0..3 */
+    int sub_size_level;       /* 0=48, 1=60, 2=72 */
     int sub_enabled;
     int show_dev_hud;
     int cw_saved_count;
@@ -148,18 +183,27 @@ typedef struct {
     int64_t now_ms;
 } HuiModel;
 
-/* Safe sidebar index <-> screen mapping helpers */
+/* Safe top-bar index <-> screen mapping helpers */
 HuiScreen hui_sidebar_screen_for_index(int idx);
 int hui_sidebar_index_for_screen(HuiScreen s);
 
-/* Geometry & hit-testing helpers (1920x1080) */
+/* 3-Capsule Floating Glass Top Bar geometry & hit-testing (1920x1080) */
 int hui_sidebar_width(float expand);
+SDL_Rect hui_topbar_brand_rect(void);
+SDL_Rect hui_topbar_center_rect(void);
 SDL_Rect hui_sidebar_item_rect(int idx, float expand);
-SDL_Rect hui_hero_banner_rect(float scroll_y);
-SDL_Rect hui_hero_play_btn_rect(float scroll_y);
+int hui_hit_test_sidebar(int mx, int my, float expand);
+int hui_hit_test_topbar_brand(int mx, int my);
+
+/* Unfold Home Screen geometry & hit-testing */
+SDL_Rect hui_unfold_card_rect(const HuiModel *m, int row, int col);
+int hui_unfold_carry_col(const HuiModel *m, int from_row, int from_col, int to_row);
+float hui_unfold_target_row_scroll_x(int col, int count, int is_stage);
+int hui_hit_test_home_row_card(const HuiModel *m, int mx, int my, int *out_row, int *out_col);
+
+/* Shared screen geometry & hit-testing helpers */
 SDL_Rect hui_retry_btn_rect(void);
 SDL_Rect hui_grid_back_rect(void);
-
 SDL_Rect hui_search_input_rect(void);
 SDL_Rect hui_search_clear_rect(void);
 SDL_Rect hui_search_filter_rect(int col);
@@ -169,8 +213,6 @@ SDL_Rect hui_sd_play_rect(void);
 SDL_Rect hui_sd_staff_chip_rect(int idx, float scroll_x);
 SDL_Rect hui_sd_season_tab_rect(int idx, float scroll_x);
 
-int hui_hit_test_sidebar(int mx, int my, float expand);
-int hui_hit_test_home_row_card(const HuiModel *m, int mx, int my, int *out_row, int *out_col);
 int hui_hit_test_browse_grid(const HuiModel *m, int mx, int my);
 int hui_hit_test_search_grid(const HuiModel *m, int mx, int my);
 int hui_hit_test_settings(int mx, int my);
