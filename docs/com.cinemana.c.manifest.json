@@ -1,0 +1,14 @@
+{
+  "id": "com.cinemana.c",
+  "version": "1.0.0",
+  "type": "native",
+  "title": "Cinemana C 1.0.0",
+  "appDescription": "Native C/SDL2 client for Shabakaty Cinemana on LG webOS 5.6 with hardware playback and Arabic RTL subtitles.",
+  "iconUri": "https://haidersameron.github.io/cinemana-tv/largeIcon.png",
+  "sourceUrl": "https://github.com/haidersameron/cinemana-tv",
+  "rootRequired": false,
+  "ipkUrl": "https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.0.0_arm.ipk",
+  "ipkHash": {
+    "sha256": "978743a2e9fd41e96510bd5fd70c9f33cca3cc8e25c3f93d39c6405c29068dd1"
+  }
+}

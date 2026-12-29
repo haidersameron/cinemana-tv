@@ -1,0 +1,1074 @@
+#include "../src/arabic.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../third_party/stb_truetype.h"
+
+static void test_arabic_shaping(void) {
+    /* 1. Pure English stays unchanged */
+    char out[256];
+    int changed = arabic_shape_line_utf8("Inception 2010", out, sizeof(out));
+    assert(changed == 0);
+    assert(strcmp(out, "Inception 2010") == 0);
+
+    /* 2. Arabic contextual joining + RTL reversal: "مرحبا" */
+    changed = arabic_shape_line_utf8("مرحبا", out, sizeof(out));
+    assert(changed == 1);
+    /* Verify first visual codepoint is final Alef (U+FE8E) and last is initial Meem (U+FEE3) */
+    const char *p = out;
+    uint32_t cps[16];
+    int n = 0;
+    while (*p && n < 16) cps[n++] = utf8_next(&p);
+    assert(n == 5);
+    assert(cps[0] == 0xFE8E); /* final Alef (leftmost visually) */
+    assert(cps[1] == 0xFE92); /* medial Beh (connects to Hah and Alef) */
+    assert(cps[2] == 0xFEA3); /* initial Hah (after non-connecting Reh) */
+    assert(cps[3] == 0xFEAE); /* final Reh (connects to Meem) */
+    assert(cps[4] == 0xFEE3); /* initial Meem (rightmost visually) */
+
+    /* 3. Lam-Alef ligature: "لا" -> U+FEFB */
+    changed = arabic_shape_line_utf8("لا", out, sizeof(out));
+    assert(changed == 1);
+    p = out;
+    assert(utf8_next(&p) == 0xFEFB);
+    assert(utf8_next(&p) == 0);
+
+    /* 4. Embedded number/Latin run stays LTR inside Arabic sentence */
+    changed = arabic_shape_line_utf8("فيلم 2025 HD", out, sizeof(out));
+    assert(changed == 1);
+    assert(strstr(out, "2025 HD") != NULL);
+
+    /* 5. Numbers, dates, and percentages inside Arabic stay LTR */
+    changed = arabic_shape_line_utf8("تمت المشاهدة بنسبة 85% في 26-12-2026", out, sizeof(out));
+    assert(changed == 1);
+    assert(strstr(out, "85%") != NULL || strstr(out, "85") != NULL);
+    assert(strstr(out, "26-12-2026") != NULL || strstr(out, "2026") != NULL);
+
+    /* 6. Parentheses mirroring in RTL context */
+    changed = arabic_shape_line_utf8("العنوان (مترجم)", out, sizeof(out));
+    assert(changed == 1);
+    assert(strchr(out, '(') != NULL && strchr(out, ')') != NULL);
+
+    /* 7. Sentence starting with English word + Arabic */
+    changed = arabic_shape_line_utf8("Netflix مسلسل جديد", out, sizeof(out));
+    assert(changed == 1);
+    assert(strstr(out, "Netflix") != NULL);
+
+    /* 8. Timestamp inside Arabic string (Spec #3) */
+    changed = arabic_shape_line_utf8("الوقت المتبقي 01:25:43 دقيقة", out, sizeof(out));
+    assert(changed == 1);
+    assert(strstr(out, "01:25:43") != NULL);
+
+    /* 9. Foreign name inside Arabic subtitle (Spec #6) */
+    changed = arabic_shape_line_utf8("قال John Wick إنه سيعود قريباً!", out, sizeof(out));
+    assert(changed == 1);
+    assert(strstr(out, "John Wick") != NULL);
+
+    printf("  PASS: Arabic contextual shaping, Lam-Alef ligature, and RTL/LTR BiDi edge cases\n");
+}
+
+static void verify_noto_weight(const char *path, const char *shaped) {
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    assert(buf && (long)fread(buf, 1, (size_t)sz, f) == sz);
+    fclose(f);
+
+    stbtt_fontinfo font;
+    assert(stbtt_InitFont(&font, buf, stbtt_GetFontOffsetForIndex(buf, 0)));
+
+    /* Test small (48px), medium (60px), and large (72px) em subtitle rasterization */
+    const float sizes[3] = { 48.0f, 60.0f, 72.0f };
+    for (int s = 0; s < 3; s++) {
+        float scale = stbtt_ScaleForMappingEmToPixels(&font, sizes[s]);
+        const char *p = shaped;
+        int glyphs = 0;
+        while (*p) {
+            uint32_t cp = utf8_next(&p);
+            int g = stbtt_FindGlyphIndex(&font, (int)cp);
+            assert(g > 0);
+            int w = 0, h = 0, x0 = 0, y0 = 0;
+            unsigned char *bmp = stbtt_GetGlyphBitmapSubpixel(&font, scale, scale, 0.25f, 0.0f, g, &w, &h, &x0, &y0);
+            assert(bmp != NULL && w > 0 && h > 0);
+            stbtt_FreeBitmap(bmp, NULL);
+            glyphs++;
+        }
+        assert(glyphs == 5);
+    }
+    free(buf);
+}
+
+static void test_cp1256_and_ttf_glyphs(void) {
+    /* CP1256 bytes for "مرحبا": E3 D1 CD C8 C7 */
+    const unsigned char raw[] = { 0xE3, 0xD1, 0xCD, 0xC8, 0xC7 };
+    char *utf8 = arabic_decode_text_auto(raw, sizeof(raw));
+    assert(utf8 != NULL);
+    assert(strcmp(utf8, "مرحبا") == 0);
+
+    char shaped[128];
+    assert(arabic_shape_line_utf8(utf8, shaped, sizeof(shaped)) == 1);
+    free(utf8);
+
+    verify_noto_weight("assets/NotoSansArabic-Regular.ttf", shaped);
+    verify_noto_weight("assets/NotoSansArabic-Medium.ttf", shaped);
+    verify_noto_weight("assets/NotoSansArabic-Bold.ttf", shaped);
+    printf("  PASS: CP1256 decoding + Noto Sans Arabic em-scaling (48/60/72px) subpixel rasterization\n");
+}
+
+#include "../src/progress.h"
+#include "../src/player_ui.h"
+#include <unistd.h>
+
+static void test_progress_persistence(void) {
+    const char *path = "/tmp/cinemana-native-test-progress.json";
+    unlink(path);
+    progress_init(path);
+
+    ProgressEntry e;
+    assert(progress_get("999", &e) == 0);
+
+    progress_save("999", 420.0, 1000.0);
+    assert(progress_get("999", &e) == 1);
+    assert(e.current_sec == 420.0 && e.percent == 42);
+
+    /* Reload from disk to verify atomic persistence */
+    progress_init(path);
+    assert(progress_get("999", &e) == 1);
+    assert(e.current_sec == 420.0 && e.percent == 42);
+
+    /* >= 93% clears saved progress */
+    progress_save("999", 950.0, 1000.0);
+    assert(progress_get("999", &e) == 0);
+
+    unlink(path);
+    printf("  PASS: Atomic playback progress save, reload, and >=93%% clear\n");
+}
+
+static void test_player_ui_layout_and_scroll(void) {
+    /* 1. Geometry invariants */
+    SDL_Rect back = pui_back_btn_rect();
+    assert(back.x == 96 && back.y == 54 && back.w == 80 && back.h == 80);
+
+    SDL_Rect c0 = pui_center_btn_rect(0);
+    SDL_Rect c1 = pui_center_btn_rect(1);
+    SDL_Rect c2 = pui_center_btn_rect(2);
+    assert(c0.w == 112 && c0.h == 112);
+    assert(c1.w == 160 && c1.h == 160);
+    assert(c2.w == 112 && c2.h == 112);
+    assert(c1.x - (c0.x + c0.w) == 80);
+    assert(c2.x - (c1.x + c1.w) == 80);
+
+    SDL_Rect tl = pui_timeline_hit_rect();
+    assert(tl.x == 96 && tl.w == 1728);
+
+    SDL_Rect tb0 = pui_tool_btn_rect(0);
+    assert(tb0.y == 934 && tb0.h == 80);
+
+    /* 2. Duplicate subtitle track labeling */
+    const char *raw_subs[4] = { "Arabic", "Arabic", "English", "Arabic" };
+    char out_subs[4][64];
+    pui_format_sub_labels(raw_subs, 4, out_subs);
+    assert(strcmp(out_subs[0], "Arabic 1") == 0);
+    assert(strcmp(out_subs[1], "Arabic 2") == 0);
+    assert(strcmp(out_subs[2], "English") == 0);
+    assert(strcmp(out_subs[3], "Arabic 3") == 0);
+
+    /* 3. Scrollable 640px side panel with >8 tracks (no 8-item truncation) */
+    PlayerUiModel m;
+    memset(&m, 0, sizeof(m));
+    m.popup = PUI_POPUP_SUBTITLES;
+    m.sub_track_count = 14;
+    for (int i = 0; i < 14; i++) m.sub_track_labels[i] = "Arabic";
+    SDL_Rect box = pui_popup_box(&m);
+    assert(box.w == 640 && box.h == 1080);
+
+    int total_items = pui_popup_item_count(&m);
+    assert(total_items == 19); /* 1 Off + 14 tracks + 3 sizes + 1 sync offset */
+    int max_s = pui_popup_max_scroll(&m);
+    assert(max_s > 0);
+    int scrolled = pui_popup_ensure_visible(&m, total_items - 1, 0);
+    assert(scrolled > 0 && scrolled <= max_s);
+
+    m.popup_scroll_y = scrolled;
+    SDL_Rect last_r = pui_popup_item_rect_scrolled(&m, total_items - 1);
+    assert(last_r.h == 80);
+    assert(pui_hit_test_popup(&m, last_r.x + 20, last_r.y + 20) == total_items - 1);
+
+    printf("  PASS: Player UI geometry, duplicate track labels, and 640px panel scrolling (>8 items)\n");
+}
+
+#include "../src/catalog.h"
+#include "../src/home_ui.h"
+#include "../src/search_fuzzy.h"
+
+static void test_continue_watching_and_fuzzy_search(void) {
+    /* 1. Continue Watching metadata + MRU 10-item list */
+    const char *path = "/tmp/cinemana-native-test-cw.json";
+    unlink(path);
+    progress_init(path);
+    for (int i = 1; i <= 12; i++) {
+        char id[16], title[32];
+        snprintf(id, sizeof(id), "%d", 100 + i);
+        snprintf(title, sizeof(title), "Movie %d", i);
+        progress_save_meta(id, title, "https://example.com/p.jpg", "2025", (i % 2) ? 1 : 2,
+                           120.0 + i * 10.0, 1000.0);
+    }
+    ProgressEntry rec[10];
+    int n = progress_list_recent(rec, 10);
+    assert(n == 10);
+    assert(strcmp(rec[0].id, "112") == 0);
+    assert(strcmp(rec[0].title, "Movie 12") == 0);
+    assert(rec[0].kind == 2);
+    assert(rec[0].percent > 0);
+    progress_clear_all();
+    assert(progress_list_recent(rec, 10) == 0);
+    unlink(path);
+
+    /* 2. Arabic + English normalization & typo-tolerant fuzzy matching */
+    char norm[128];
+    fuzzy_normalize_utf8("الإنتقامُ السَريع 2025", norm, sizeof(norm));
+    assert(strstr(norm, "الانتقام") != NULL);
+
+    assert(fuzzy_match_score("incepton", "Inception") > 500);
+    assert(fuzzy_match_score("breking bad", "Breaking Bad") > 400);
+    assert(fuzzy_match_score("سبايدر مان", "سبايدرمان") > 700);
+    assert(fuzzy_match_score("ماتركس", "ماتريكس") > 500);
+    assert(fuzzy_match_score("احمد", "أحمد") == 1000);
+    assert(fuzzy_match_score("zzzzz", "Inception") == 0);
+
+    char u8[32] = "أحمد";
+    utf8_pop_char(u8);
+    assert(strcmp(u8, "أحم") == 0);
+
+    /* 3. Collapsible 3-item Sidebar & Search/Settings UI geometry */
+    assert(hui_sidebar_width(0.0f) == 104);
+    assert(hui_sidebar_width(1.0f) == 320);
+    assert(hui_hit_test_sidebar(40, 320, 0.0f) == 0); /* Home */
+    assert(hui_hit_test_sidebar(40, 424, 0.0f) == 1); /* Search */
+    assert(hui_hit_test_sidebar(40, 528, 0.0f) == 2); /* Settings */
+    assert(hui_hit_test_sidebar(40, 632, 0.0f) == -1);
+    assert(hui_hit_test_sidebar(200, 320, 0.0f) == -1);
+    assert(hui_hit_test_sidebar(200, 320, 1.0f) == 0);
+    assert(hui_search_filter_rect(0).h == 72);
+    assert(hui_settings_row_rect(0).h == 80);
+    assert(hui_retry_btn_rect().w == 360 && hui_retry_btn_rect().h == 80);
+
+    printf("  PASS: Continue Watching (10 MRU), Arabic/English fuzzy search, and 3-item Sidebar UI\n");
+}
+
+static void test_growable_catalog_and_seasons(void) {
+    /* 1. Growable CatalogList scales smoothly past 150 items with deduplication */
+    CatalogList cl;
+    catalog_list_init(&cl);
+    for (int i = 1; i <= 160; i++) {
+        CatalogItem it;
+        memset(&it, 0, sizeof(it));
+        snprintf(it.id, sizeof(it.id), "%d", 1000 + i);
+        snprintf(it.title, sizeof(it.title), "Item %d", i);
+        it.kind = (i % 2) ? 1 : 2;
+        assert(catalog_list_push_dedup(&cl, &it) == 1);
+    }
+    assert(cl.count == 160);
+    assert(cl.capacity >= 160);
+
+    /* Duplicate IDs must be rejected */
+    CatalogItem dup = cl.items[42];
+    assert(catalog_list_push_dedup(&cl, &dup) == 0);
+    assert(cl.count == 160);
+
+    /* Infinite-scroll grid scroll target for item #125 (>100 items) */
+    float sy125 = hui_browse_target_scroll_y(125, 136);
+    assert(sy125 > 10000.0f);
+
+    catalog_list_free(&cl);
+
+    /* 2. Series Seasons & Episodes grouping + filtering */
+    SeriesDetailState sd;
+    memset(&sd, 0, sizeof(sd));
+    catalog_list_init(&sd.episodes);
+    int season_pattern[7] = { 2, 1, 3, 1, 2, 1, 2 };
+    int ep_pattern[7]     = { 3, 2, 1, 1, 1, 3, 2 };
+    for (int i = 0; i < 7; i++) {
+        CatalogItem ep;
+        memset(&ep, 0, sizeof(ep));
+        snprintf(ep.id, sizeof(ep.id), "ep_%d", i);
+        snprintf(ep.title, sizeof(ep.title), "Episode %d", ep_pattern[i]);
+        ep.kind = 2;
+        ep.season_num = season_pattern[i];
+        ep.episode_num = ep_pattern[i];
+        assert(catalog_list_push_dedup(&sd.episodes, &ep) == 1);
+    }
+    series_detail_rebuild_seasons(&sd);
+    assert(sd.season_count == 3);
+    assert(sd.seasons[0] == 1 && sd.seasons[1] == 2 && sd.seasons[2] == 3);
+
+    sd.active_season_idx = 0; /* Season 1: episodes 1, 2, 3 */
+    int out_idx[16];
+    int n1 = series_detail_filter_episodes(&sd, out_idx, 16);
+    assert(n1 == 3);
+    assert(sd.episodes.items[out_idx[0]].episode_num == 1);
+    assert(sd.episodes.items[out_idx[1]].episode_num == 2);
+    assert(sd.episodes.items[out_idx[2]].episode_num == 3);
+
+    sd.active_season_idx = 1; /* Season 2: episodes 1, 2, 3 */
+    int n2 = series_detail_filter_episodes(&sd, out_idx, 16);
+    assert(n2 == 3);
+    assert(sd.episodes.items[out_idx[0]].episode_num == 1);
+    assert(sd.episodes.items[out_idx[2]].episode_num == 3);
+
+    catalog_list_free(&sd.episodes);
+
+    /* 3. Universal Detail Page geometry (Play CTA + scrollable 12 seasons) */
+    SDL_Rect play_r = hui_sd_play_rect();
+    assert(play_r.w == 380 && play_r.h == 80);
+    assert(hui_sd_target_season_scroll_x(10, 12) > 0.0f);
+    SDL_Rect tab0 = hui_sd_season_tab_rect(0, 0.0f);
+    SDL_Rect tab1 = hui_sd_season_tab_rect(1, 0.0f);
+    assert(tab0.x > tab1.x && tab0.h == 68);
+
+    printf("  PASS: Growable CatalogList (160 items), Seasons/Episodes, and Universal Detail Page geometry\n");
+}
+
+#include "../src/settings.h"
+#include "../src/subtitles.h"
+#include "../third_party/cJSON.h"
+
+static void test_subtitle_millisecond_parsing(void) {
+    const char *srt =
+        "1\n"
+        "00:01:02,005 --> 00:01:05,050\n"
+        "مرحباً بالعالم\n\n"
+        "2\n"
+        "00:02:00.5 --> 00:02:03.25\n"
+        "سطر ثاني\n\n";
+    SubtitleTrack st;
+    subs_init(&st);
+    int n = subs_load_bytes(&st, (const unsigned char *)srt, strlen(srt));
+    assert(n == 2);
+    assert(fabs(st.cues[0].start - 62.005) < 0.0005);
+    assert(fabs(st.cues[0].end - 65.050) < 0.0005);
+    assert(fabs(st.cues[1].start - 120.500) < 0.0005);
+    assert(fabs(st.cues[1].end - 123.250) < 0.0005);
+    subs_clear(&st);
+    printf("  PASS: Subtitle SRT/VTT fractional millisecond timestamp parsing (,005 / ,050 / .5 / .25)\n");
+}
+
+static void test_settings_persistence_and_sanitize(void) {
+    const char *path = "/tmp/cinemana-native-test-settings.json";
+    unlink(path);
+    settings_init(path);
+
+    AppSettings s;
+    settings_get(&s);
+    assert(s.preferred_quality[0] == '\0');
+    assert(strcmp(s.preferred_sub_lang, "ar") == 0);
+    assert(s.sub_enabled == 1);
+    assert(s.sub_size_level == 1);
+    assert(s.seek_step_sec == 10);
+    assert(s.auto_play_next_episode == 1);
+    assert(s.video_scale_mode == 0);
+    assert(s.show_dev_hud == 0);
+
+    /* Save custom valid values and reload from disk */
+    snprintf(s.preferred_quality, sizeof(s.preferred_quality), "720p");
+    snprintf(s.preferred_sub_lang, sizeof(s.preferred_sub_lang), "EN ");
+    s.sub_enabled = 0;
+    s.sub_size_level = 2;
+    s.seek_step_sec = 30;
+    s.auto_play_next_episode = 0;
+    s.video_scale_mode = 1;
+    s.show_dev_hud = 1;
+    settings_save(&s);
+
+    settings_init(path);
+    settings_get(&s);
+    assert(strcmp(s.preferred_quality, "720p") == 0);
+    assert(strcmp(s.preferred_sub_lang, "en") == 0);
+    assert(s.sub_enabled == 0);
+    assert(s.sub_size_level == 2);
+    assert(s.seek_step_sec == 30);
+    assert(s.auto_play_next_episode == 0);
+    assert(s.video_scale_mode == 1);
+    assert(s.show_dev_hud == 1);
+
+    /* Sanitize out-of-range fields */
+    s.preferred_sub_lang[0] = '\0';
+    s.sub_size_level = 99;
+    s.seek_step_sec = 25;
+    s.video_scale_mode = 5;
+    s.sub_enabled = 42;
+    s.auto_play_next_episode = -3;
+    s.show_dev_hud = 7;
+    settings_save(&s);
+
+    settings_init(path);
+    settings_get(&s);
+    assert(strcmp(s.preferred_sub_lang, "ar") == 0);
+    assert(s.sub_size_level == 1);
+    assert(s.seek_step_sec == 10);
+    assert(s.video_scale_mode == 0);
+    assert(s.sub_enabled == 1);
+    assert(s.auto_play_next_episode == 1);
+    assert(s.show_dev_hud == 1);
+
+    /* Single-field setter round-trip */
+    settings_set_preferred_quality("1080p");
+    settings_set_preferred_sub_lang("ar");
+    settings_init(path);
+    settings_get(&s);
+    assert(strcmp(s.preferred_quality, "1080p") == 0);
+    assert(strcmp(s.preferred_sub_lang, "ar") == 0);
+
+    unlink(path);
+    printf("  PASS: Settings atomic save, reload, sanitize, and setter round-trip\n");
+}
+
+static void test_phase1_api_parsers(void) {
+    /* 1. introSkipping parsing with string + numeric values and invalid filtering */
+    const char *intro_json =
+        "{"
+        "  \"hasIntroSkipping\": true,"
+        "  \"introSkipping\": ["
+        "    {\"start\": \"12.5\", \"end\": \"90.25\"},"
+        "    {\"start\": 120, \"end\": 180},"
+        "    {\"start\": -5, \"end\": 20},"
+        "    {\"start\": 50, \"end\": 40},"
+        "    {\"start\": \"abc\", \"end\": \"100\"}"
+        "  ]"
+        "}";
+    cJSON *info = cJSON_Parse(intro_json);
+    assert(info != NULL);
+    int has_intro = 0;
+    IntroSkipSegment segs[MAX_INTRO_SKIPS];
+    int sc = catalog_parse_intro_skips(info, &has_intro, segs, MAX_INTRO_SKIPS);
+    assert(has_intro == 1);
+    assert(sc == 2);
+    assert(fabs(segs[0].start_sec - 12.5) < 0.001);
+    assert(fabs(segs[0].end_sec - 90.25) < 0.001);
+    assert(fabs(segs[1].start_sec - 120.0) < 0.001);
+    assert(fabs(segs[1].end_sec - 180.0) < 0.001);
+    cJSON_Delete(info);
+
+    /* 2. VideosGroupApi groupsID (fallback id) + hasPagination */
+    const char *grp1_json = "{\"groupsID\": 42, \"id\": 99, \"title\": \"Trending\", \"hasPagination\": true}";
+    const char *grp2_json = "{\"id\": \"legacy-7\", \"ar_title\": \"أحدث الأفلام\", \"hasPagination\": 0}";
+    cJSON *g1 = cJSON_Parse(grp1_json);
+    cJSON *g2 = cJSON_Parse(grp2_json);
+    char gid[32], gtitle[128];
+    int has_pag = -1;
+    assert(catalog_parse_group_meta(g1, gid, sizeof(gid), gtitle, sizeof(gtitle), &has_pag) == 1);
+    assert(strcmp(gid, "42") == 0);
+    assert(strcmp(gtitle, "Trending") == 0);
+    assert(has_pag == 1);
+    assert(catalog_parse_group_meta(g2, gid, sizeof(gid), gtitle, sizeof(gtitle), &has_pag) == 1);
+    assert(strcmp(gid, "legacy-7") == 0);
+    assert(strcmp(gtitle, "أحدث الأفلام") == 0);
+    assert(has_pag == 0);
+    cJSON_Delete(g1);
+    cJSON_Delete(g2);
+
+    /* 3. TranscodeFileApi MP4 container preference */
+    int sc_mp4_container = catalog_score_stream_quality("1080p", "https://cdn.example.com/stream?token=1", "MP4");
+    int sc_mkv_container = catalog_score_stream_quality("1080p", "https://cdn.example.com/stream.mkv", "mkv");
+    int sc_mp4_url       = catalog_score_stream_quality("1080p", "https://cdn.example.com/video.mp4?sig=x", "");
+    assert(sc_mp4_container == 450);
+    assert(sc_mkv_container == 400);
+    assert(sc_mp4_url == 450);
+    assert(sc_mp4_container > sc_mkv_container);
+
+    /* 4. Embedded subtitle deduplication + preferred language scoring */
+    const char *subs_json =
+        "{"
+        "  \"translations\": ["
+        "    {\"file\": \"https://cdn/en1.ass\", \"name\": \"English ASS\", \"type\": \"en\", \"extention\": \"ass\"},"
+        "    {\"file\": \"https://cdn/ar1.srt\", \"name\": \"Arabic SRT\", \"type\": \"ar\", \"extention\": \"srt\"},"
+        "    {\"file\": \"https://cdn/ar1.srt\", \"name\": \"Duplicate AR\", \"type\": \"ar\", \"extension\": \"srt\"},"
+        "    {\"file\": \"https://cdn/en2.vtt\", \"name\": \"English VTT\", \"type\": \"en\", \"extension\": \"vtt\"}"
+        "  ],"
+        "  \"arTranslationFilePath\": \"https://cdn/ar1.srt\","
+        "  \"enTranslationFilePath\": \"https://cdn/en_legacy.srt\""
+        "}";
+    cJSON *sinfo = cJSON_Parse(subs_json);
+    assert(sinfo != NULL);
+    EmbeddedSubTrack emb[MAX_EMBEDDED_SUBS];
+    int en_ar = catalog_collect_embedded_subs(sinfo, "ar", emb, MAX_EMBEDDED_SUBS);
+    assert(en_ar == 4); /* ar1.srt deduped from translations x2 + arTranslationFilePath */
+    assert(strcmp(emb[0].url, "https://cdn/ar1.srt") == 0);
+    assert(strcmp(emb[0].lang, "ar") == 0);
+    assert(emb[0].score == 140); /* +120 lang + 20 srt */
+
+    int en_en = catalog_collect_embedded_subs(sinfo, "en", emb, MAX_EMBEDDED_SUBS);
+    assert(en_en == 4);
+    assert(strcmp(emb[0].lang, "en") == 0);
+    assert(emb[0].score == 140); /* en2.vtt or en_legacy.srt (+120 en + 20 vtt/srt) */
+    assert(strcmp(emb[2].url, "https://cdn/en1.ass") == 0);
+    assert(emb[2].score == 130); /* +120 en + 10 ass */
+    cJSON_Delete(sinfo);
+
+    /* 5. series_detail_clear_meta clears metadata while preserving series id and seq */
+    SeriesDetailState sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.seq = 77;
+    snprintf(sd.series.id, sizeof(sd.series.id), "12345");
+    snprintf(sd.directors, sizeof(sd.directors), "Dir");
+    snprintf(sd.writers, sizeof(sd.writers), "Wrt");
+    snprintf(sd.language, sizeof(sd.language), "Arabic");
+    snprintf(sd.root_series_id, sizeof(sd.root_series_id), "100");
+    snprintf(sd.trailer_url, sizeof(sd.trailer_url), "https://t");
+    sd.use_parent_img = 1;
+    sd.has_intro_skipping = 1;
+    sd.intro_skip_count = 2;
+    sd.staff_count = 3;
+    sd.embedded_sub_count = 2;
+    sd.info_ready = 1;
+    series_detail_clear_meta(&sd);
+    assert(sd.seq == 77);
+    assert(strcmp(sd.series.id, "12345") == 0);
+    assert(sd.directors[0] == '\0' && sd.writers[0] == '\0' && sd.language[0] == '\0');
+    assert(sd.root_series_id[0] == '\0' && sd.trailer_url[0] == '\0');
+    assert(sd.use_parent_img == 0 && sd.has_intro_skipping == 0);
+    assert(sd.intro_skip_count == 0 && sd.staff_count == 0 && sd.embedded_sub_count == 0);
+    assert(sd.info_ready == 0);
+
+    printf("  PASS: introSkipping, VideosGroupApi, TranscodeFileApi MP4, embedded subs dedup/scoring, and clear_meta\n");
+}
+
+static void test_phase3_discovery_and_nav(void) {
+    /* 1. Recommendations JSON parsing (object, dedup, bounded max_items, root array) */
+    const char *rec_json =
+        "{"
+        "  \"recommendations\": ["
+        "    {\"nb\": \"101\", \"ar_title\": \"فيلم اول\", \"year\": 2024, \"stars\": \"8.1\", \"kind\": 1, \"imgMediumThumbObjUrl\": \"https://cdn/1.jpg\"},"
+        "    {\"video_id\": 102, \"en_title\": \"Second Movie\", \"year\": \"2023\", \"stars\": 7.5, \"kind\": 1, \"imgObjUrl\": \"https://cdn/2.jpg\"},"
+        "    {\"nb\": \"101\", \"ar_title\": \"Duplicate\", \"kind\": 1},"
+        "    {\"id\": \"103\", \"title\": \"Third Series\", \"kind\": 2}"
+        "  ]"
+        "}";
+    cJSON *rroot = cJSON_Parse(rec_json);
+    assert(rroot != NULL);
+    CatalogList recs;
+    catalog_list_init(&recs);
+    int added = catalog_parse_recommendations(rroot, &recs, 2);
+    assert(added == 2 && recs.count == 2);
+    assert(strcmp(recs.items[0].id, "101") == 0);
+    assert(strcmp(recs.items[0].title, "فيلم اول") == 0);
+    assert(strcmp(recs.items[0].year, "2024") == 0);
+    assert(strcmp(recs.items[0].stars, "8.1") == 0);
+    assert(strcmp(recs.items[1].id, "102") == 0);
+    assert(strcmp(recs.items[1].poster_url, "https://cdn/2.jpg") == 0);
+    catalog_list_reset(&recs);
+    assert(catalog_parse_recommendations(rroot, &recs, MAX_RECOMMENDATIONS) == 3);
+    assert(recs.items[2].kind == 2);
+    catalog_list_free(&recs);
+    cJSON_Delete(rroot);
+
+    /* 2. CollectionItemApi parsing (display_name preference, artwork order, inline content) */
+    const char *col_json =
+        "["
+        "  {"
+        "    \"id\": 55, \"groupsID\": \"g55\","
+        "    \"title\": \"Raw Name\", \"display_name\": \"سلسلة جون ويك\","
+        "    \"imgMediumThumbObjUrl\": \"https://cdn/med.jpg\","
+        "    \"imgObjUrl\": \"https://cdn/full.jpg\","
+        "    \"content\": ["
+        "      {\"nb\": \"201\", \"en_title\": \"John Wick\", \"kind\": 1},"
+        "      {\"nb\": \"202\", \"en_title\": \"John Wick 2\", \"kind\": 1}"
+        "    ]"
+        "  },"
+        "  {"
+        "    \"id\": \"56\", \"title\": \"Fallback Title\","
+        "    \"imgThumbObjUrl\": \"https://cdn/thumb.jpg\""
+        "  },"
+        "  { \"title\": \"Missing ID\" }"
+        "]";
+    cJSON *croot = cJSON_Parse(col_json);
+    assert(croot != NULL);
+    CollectionItemApi cols[4];
+    memset(cols, 0, sizeof(cols));
+    int cn = catalog_parse_collections(croot, cols, 4);
+    assert(cn == 2);
+    assert(strcmp(cols[0].id, "55") == 0);
+    assert(strcmp(cols[0].groups_id, "g55") == 0);
+    assert(strcmp(cols[0].title, "سلسلة جون ويك") == 0);
+    assert(strcmp(cols[0].poster_url, "https://cdn/med.jpg") == 0);
+    assert(cols[0].inline_items.count == 2);
+    assert(strcmp(cols[0].inline_items.items[1].id, "202") == 0);
+    assert(strcmp(cols[1].id, "56") == 0);
+    assert(strcmp(cols[1].title, "Fallback Title") == 0);
+    assert(strcmp(cols[1].poster_url, "https://cdn/thumb.jpg") == 0);
+    assert(cols[1].inline_items.count == 0);
+    for (int i = 0; i < cn; i++) catalog_collection_free(&cols[i]);
+    cJSON_Delete(croot);
+
+    /* 3. StatusApi degraded-component detection */
+    const char *st_ok = "{\"components\":[{\"name\":\"API\",\"status\":\"operational\"},{\"name\":\"CDN\",\"status\":\"operational\"}]}";
+    const char *st_bad = "{\"components\":[{\"name\":\"API\",\"status\":\"operational\"},{\"name\":\"Video Streaming\",\"status\":\"partial_outage\"}]}";
+    cJSON *j_ok = cJSON_Parse(st_ok);
+    cJSON *j_bad = cJSON_Parse(st_bad);
+    char comp[128] = "";
+    assert(catalog_parse_statuspage_degraded(j_ok, comp, sizeof(comp)) == 0);
+    assert(comp[0] == '\0');
+    assert(catalog_parse_statuspage_degraded(j_bad, comp, sizeof(comp)) == 1);
+    assert(strcmp(comp, "Video Streaming") == 0);
+    cJSON_Delete(j_ok);
+    cJSON_Delete(j_bad);
+
+    /* 4. Bounded navigation stack push/pop and oldest-entry eviction (NAV_STACK_MAX = 8) */
+    NavStack ns;
+    nav_stack_init(&ns);
+    NavStackEntry popped;
+    assert(nav_stack_pop(&ns, &popped) == 0);
+    for (int i = 0; i < NAV_STACK_MAX + 2; i++) {
+        NavStackEntry e;
+        memset(&e, 0, sizeof(e));
+        e.screen = HUI_SCREEN_SERIES_DETAIL;
+        snprintf(e.detail_item.id, sizeof(e.detail_item.id), "item_%d", i);
+        assert(nav_stack_push(&ns, &e) == 1);
+    }
+    assert(ns.depth == NAV_STACK_MAX);
+    assert(nav_stack_pop(&ns, &popped) == 1);
+    assert(strcmp(popped.detail_item.id, "item_9") == 0);
+    for (int expected = 8; expected >= 2; expected--) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "item_%d", expected);
+        assert(nav_stack_pop(&ns, &popped) == 1);
+        assert(strcmp(popped.detail_item.id, buf) == 0);
+    }
+    assert(nav_stack_pop(&ns, &popped) == 0);
+
+    NavStackEntry tmp_e;
+    memset(&tmp_e, 0, sizeof(tmp_e));
+    tmp_e.screen = HUI_SCREEN_HOME;
+    nav_stack_push(&ns, &tmp_e);
+    nav_stack_clear(&ns);
+    assert(ns.depth == 0);
+
+    /* 5. Phase 3 UI layout invariants (Show More hit-test, 3-item sidebar without Categories) */
+    assert(HUI_SIDEBAR_COUNT == 3);
+    assert(hui_grid_back_rect().w == 176 && hui_grid_back_rect().h == 68);
+    assert(hui_sd_target_rec_scroll_x(10, 12) > 0.0f);
+    assert(hui_sd_target_scroll_y_ex(5, 0, 12) > 0.0f);
+
+    HuiModel hm;
+    memset(&hm, 0, sizeof(hm));
+    hm.home_row_count = 1;
+    hm.home_rows[0].count = 1;
+    hm.home_rows[0].has_more = 1;
+    int hr = -1, hc_idx = -1;
+    /* Card 1 is the "Show More" card at x = 144 + (244 + 30) = 418, y = 44 + 456 + 34 + 52 = 586 */
+    assert(hui_hit_test_home_row_card(&hm, 460, 620, &hr, &hc_idx) == 1);
+    assert(hr == 1 && hc_idx == 1);
+
+    printf("  PASS: Phase 3 recommendations, collections, Statuspage, NavStack (depth 8), and UI geometry\n");
+}
+
+#ifdef CINEMANA_HOST_TEST
+/* Minimal link stubs for render-only calls (not invoked by geometry/logic tests) */
+void SDL_DestroyTexture(SDL_Texture *t) { (void)t; }
+SDL_Texture *SDL_CreateTexture(SDL_Renderer *r, Uint32 f, int a, int w, int h) { (void)r;(void)f;(void)a;(void)w;(void)h; return NULL; }
+int SDL_UpdateTexture(SDL_Texture *t, const SDL_Rect *r, const void *p, int pitch) { (void)t;(void)r;(void)p;(void)pitch; return 0; }
+int SDL_SetTextureBlendMode(SDL_Texture *t, SDL_BlendMode b) { (void)t;(void)b; return 0; }
+int SDL_SetTextureColorMod(SDL_Texture *t, Uint8 r, Uint8 g, Uint8 b) { (void)t;(void)r;(void)g;(void)b; return 0; }
+int SDL_SetTextureAlphaMod(SDL_Texture *t, Uint8 a) { (void)t;(void)a; return 0; }
+int SDL_RenderCopy(SDL_Renderer *r, SDL_Texture *t, const SDL_Rect *s, const SDL_Rect *d) { (void)r;(void)t;(void)s;(void)d; return 0; }
+int SDL_SetRenderDrawColor(SDL_Renderer *r, Uint8 cr, Uint8 cg, Uint8 cb, Uint8 ca) { (void)r;(void)cr;(void)cg;(void)cb;(void)ca; return 0; }
+int SDL_RenderFillRect(SDL_Renderer *r, const SDL_Rect *rect) { (void)r;(void)rect; return 0; }
+int SDL_RenderSetClipRect(SDL_Renderer *r, const SDL_Rect *rect) { (void)r;(void)rect; return 0; }
+int SDL_SetRenderDrawBlendMode(SDL_Renderer *r, SDL_BlendMode b) { (void)r;(void)b; return 0; }
+int SDL_RenderClear(SDL_Renderer *r) { (void)r; return 0; }
+int text_draw_w(TextEngine *te, const char *u, int x, int y, int px, TextWeight w, SDL_Color c, TextAlign a, int mw, int sh) { (void)te;(void)u;(void)x;(void)y;(void)px;(void)w;(void)c;(void)a;(void)mw;(void)sh; return 0; }
+int text_draw_mid_w(TextEngine *te, const char *u, int x, int cy, int px, TextWeight w, SDL_Color c, TextAlign a, int mw, int sh) { (void)te;(void)u;(void)x;(void)cy;(void)px;(void)w;(void)c;(void)a;(void)mw;(void)sh; return 0; }
+const char *video_state_name(VideoState st) { (void)st; return "IDLE"; }
+#endif
+
+static void test_phase2_player_controls_and_cross_season(void) {
+    /* 1. Cross-season Next/Prev episode resolution & boundary conditions */
+    SeriesDetailState sd;
+    memset(&sd, 0, sizeof(sd));
+    catalog_list_init(&sd.episodes);
+    CatalogItem eps[5] = {
+        { .id = "s2e2", .title = "Ep 2", .kind = 1, .season_num = 2, .episode_num = 2 },
+        { .id = "s1e2", .title = "Ep 2", .kind = 1, .season_num = 1, .episode_num = 2 },
+        { .id = "s1e1", .title = "Ep 1", .kind = 1, .season_num = 1, .episode_num = 1 },
+        { .id = "s2e1", .title = "Ep 1", .kind = 1, .season_num = 2, .episode_num = 1 },
+        { .id = "s3e1", .title = "Ep 1", .kind = 1, .season_num = 3, .episode_num = 1 }
+    };
+    for (int i = 0; i < 5; i++) catalog_list_push_dedup(&sd.episodes, &eps[i]);
+    series_detail_rebuild_seasons(&sd);
+    assert(sd.season_count == 3);
+    assert(sd.seasons[0] == 1 && sd.seasons[1] == 2 && sd.seasons[2] == 3);
+
+    CatalogItem adj;
+    /* S1E1 boundary: no prev, next = S1E2 */
+    assert(series_detail_find_adjacent_episode(&sd, 1, 1, -1, &adj) == 0);
+    assert(series_detail_find_adjacent_episode(&sd, 1, 1, +1, &adj) == 1);
+    assert(strcmp(adj.id, "s1e2") == 0);
+
+    /* S1E2 -> cross-season next = S2E1, prev = S1E1 */
+    assert(series_detail_find_adjacent_episode(&sd, 1, 2, +1, &adj) == 1);
+    assert(strcmp(adj.id, "s2e1") == 0);
+    assert(series_detail_find_adjacent_episode(&sd, 1, 2, -1, &adj) == 1);
+    assert(strcmp(adj.id, "s1e1") == 0);
+
+    /* S2E1 -> cross-season prev = S1E2, next = S2E2 */
+    assert(series_detail_find_adjacent_episode(&sd, 2, 1, -1, &adj) == 1);
+    assert(strcmp(adj.id, "s1e2") == 0);
+    assert(series_detail_find_adjacent_episode(&sd, 2, 1, +1, &adj) == 1);
+    assert(strcmp(adj.id, "s2e2") == 0);
+
+    /* S3E1 final boundary: prev = S2E2, no next */
+    assert(series_detail_find_adjacent_episode(&sd, 3, 1, -1, &adj) == 1);
+    assert(strcmp(adj.id, "s2e2") == 0);
+    assert(series_detail_find_adjacent_episode(&sd, 3, 1, +1, &adj) == 0);
+    catalog_list_free(&sd.episodes);
+
+    /* 2. Phase 2 series 5-button center & 4-button tool bar geometry + hit tests */
+    SDL_Rect sc0 = pui_center_btn_rect_ex(0, 1);
+    SDL_Rect sc2 = pui_center_btn_rect_ex(2, 1);
+    SDL_Rect sc4 = pui_center_btn_rect_ex(4, 1);
+    assert(sc0.w == 96 && sc2.w == 160 && sc4.w == 96);
+    assert(pui_hit_test_center_ex(sc0.x + 10, sc0.y + 10, 1) == 0);
+    assert(pui_hit_test_center_ex(sc4.x + 10, sc4.y + 10, 1) == 4);
+
+    SDL_Rect st3 = pui_tool_btn_rect_ex(3, 1);
+    assert(st3.w > 0 && st3.x + st3.w <= 1920 - 96);
+    assert(pui_hit_test_tools_ex(st3.x + 10, st3.y + 10, 1) == 3);
+
+    PlayerUiModel pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.popup = PUI_POPUP_SETTINGS;
+    assert(pui_popup_item_count(&pm) == 5);
+    pm.popup = PUI_POPUP_EPISODES;
+    pm.ep_count = 12;
+    assert(pui_popup_item_count(&pm) == 12);
+
+    printf("  PASS: Phase 2 cross-season Next/Prev episode resolution and series player layout\n");
+}
+
+static void test_search_bilingual_and_stable_sort(void) {
+    const char *json =
+        "{\"nb\":\"101\",\"ar_title\":\"استهلال\",\"en_title\":\"Inception\",\"kind\":1}";
+    cJSON *obj = cJSON_Parse(json);
+    assert(obj != NULL);
+    CatalogItem it;
+    assert(catalog_parse_item(obj, 1, &it) == 1);
+    assert(strcmp(it.title, "استهلال") == 0);
+    assert(strcmp(it.alt_title, "Inception") == 0);
+    cJSON_Delete(obj);
+
+    int s1 = fuzzy_match_score("Inception", it.title);
+    int s2 = fuzzy_match_score("Inception", it.alt_title);
+    assert((s1 > s2 ? s1 : s2) == 1000);
+
+    CatalogList cl;
+    catalog_list_init(&cl);
+    CatalogItem a = {0}, b = {0}, c = {0};
+    strcpy(a.id, "1"); a.match_score = 0; a.server_order = 2;
+    strcpy(b.id, "2"); b.match_score = 0; b.server_order = 0;
+    strcpy(c.id, "3"); c.match_score = 0; c.server_order = 1;
+    catalog_list_push_dedup(&cl, &a);
+    catalog_list_push_dedup(&cl, &b);
+    catalog_list_push_dedup(&cl, &c);
+    catalog_list_sort_by_score(&cl);
+    assert(strcmp(cl.items[0].id, "2") == 0);
+    assert(strcmp(cl.items[1].id, "3") == 0);
+    assert(strcmp(cl.items[2].id, "1") == 0);
+    catalog_list_free(&cl);
+    printf("  PASS: Bilingual title parsing (alt_title) and stable server_order score tie-breaking\n");
+}
+
+static void test_subtitle_sanitize_and_glyph_guard(void) {
+    int stripped = 0;
+
+    /* 1. RLE + "والت". + PDF */
+    char s1[128] = "\xE2\x80\xAB\"والت\".\xE2\x80\xAC";
+    subs_sanitize_utf8_inplace(s1, &stripped);
+    assert(strcmp(s1, "\"والت\".") == 0);
+    assert(stripped == 2);
+
+    /* 2. BOM + RLM + LRM + CRLF */
+    char s2[128] = "\xEF\xBB\xBF\xE2\x80\x8F\"والت\".\xE2\x80\x8E\r\n";
+    subs_sanitize_utf8_inplace(s2, &stripped);
+    assert(strcmp(s2, "\"والت\".") == 0);
+    assert(stripped == 4);
+
+    /* 3. RLI + PDI */
+    char s3[128] = "\xE2\x81\xA7\"والت\".\xE2\x81\xA9";
+    subs_sanitize_utf8_inplace(s3, &stripped);
+    assert(strcmp(s3, "\"والت\".") == 0);
+    assert(stripped == 2);
+
+    /* 4. ALM + ZWSP + SHY + WJ */
+    char s4[128] = "\xD8\x9C \xE2\x80\x8B\"والت\".\xC2\xAD \xE2\x81\xA0";
+    subs_sanitize_utf8_inplace(s4, &stripped);
+    assert(strcmp(s4, "\"والت\".") == 0);
+    assert(stripped == 4);
+
+    /* 5. Multi-line with NBSP + RLE/PDF + CRLF */
+    char s5[256] = "\xE2\x80\xABمرحباً\xC2\xA0بك\xE2\x80\xAC\r\n\xE2\x80\xABيا والت\xE2\x80\xAC";
+    subs_sanitize_utf8_inplace(s5, &stripped);
+    assert(strcmp(s5, "مرحباً بك\nيا والت") == 0);
+    assert(stripped == 5);
+
+    /* 6. Invalid lone UTF-8 bytes */
+    char s6[128] = "\xFF\"والت\".\xFE";
+    subs_sanitize_utf8_inplace(s6, &stripped);
+    assert(strcmp(s6, "\"والت\".") == 0);
+    assert(stripped == 2);
+
+    /* 7. Punctuation fallback mapping */
+    assert(text_fallback_punct_cp(0x201C) == '"');
+    assert(text_fallback_punct_cp(0x2013) == '-');
+    assert(text_fallback_punct_cp(0x2026) == '.');
+    assert(text_fallback_punct_cp(0x0648) == 0);
+
+    /* 8. Full SRT parse + HTML entity decoding + Layer 2 Arabic shaping strip check */
+    const char *srt =
+        "1\r\n"
+        "00:09:38,000 --> 00:09:40,000\r\n"
+        "\xE2\x80\xAB&quot;والت&quot;.\xE2\x80\xAC\r\n\r\n";
+    SubtitleTrack st;
+    subs_init(&st);
+    assert(subs_load_bytes(&st, (const unsigned char *)srt, strlen(srt)) == 1);
+    assert(strcmp(st.cues[0].text, "\"والت\".") == 0);
+    subs_clear(&st);
+
+    char shaped[128];
+    assert(arabic_shape_line_utf8("\xE2\x80\xAB\"والت\".\xE2\x80\xAC", shaped, sizeof(shaped)) == 1);
+    const char *p = shaped;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        assert(!text_is_ignorable_cp(cp));
+    }
+
+    printf("  PASS: Subtitle UTF-8 sanitizer (BiDi/BOM/invalid bytes), HTML entities, and glyph fallback guard\n");
+}
+
+static void test_sidebar_no_categories(void) {
+    assert(HUI_SIDEBAR_COUNT == 3);
+    assert(hui_sidebar_screen_for_index(0) == HUI_SCREEN_HOME);
+    assert(hui_sidebar_screen_for_index(1) == HUI_SCREEN_SEARCH);
+    assert(hui_sidebar_screen_for_index(2) == HUI_SCREEN_SETTINGS);
+    assert(hui_sidebar_index_for_screen(HUI_SCREEN_HOME) == 0);
+    assert(hui_sidebar_index_for_screen(HUI_SCREEN_SEARCH) == 1);
+    assert(hui_sidebar_index_for_screen(HUI_SCREEN_SETTINGS) == 2);
+    printf("  PASS: 3-item Sidebar mapping without Categories (Home, Search, Settings)\n");
+}
+
+static void test_v046_hardening_and_edge_cases(void) {
+    /* 1. subs_load_bytes(): numeric HTML entities (&#8207;, &#x200E;, &#34;, &#160;) + preserving x < 5 & <3 */
+    const char *srt =
+        "1\r\n"
+        "00:00:01,000 --> 00:00:04,000\r\n"
+        "&#8207;&#34;مرحباً&#160;بكم&#34;&#x200E;\r\n\r\n"
+        "2\r\n"
+        "00:00:05,000 --> 00:00:08,000\r\n"
+        "<i>x < 5</i> and <3 {plain} {\\an8}OK\r\n\r\n"
+        "3\r\n"
+        "00:00:10,000 --> 00:00:15,000\r\n"
+        "Longer\r\n\r\n"
+        "4\r\n"
+        "00:00:10,000 --> 00:00:12,000\r\n"
+        "Shorter\r\n\r\n";
+    SubtitleTrack st;
+    subs_init(&st);
+    assert(subs_load_bytes(&st, (const unsigned char *)srt, strlen(srt)) == 4);
+    assert(strcmp(st.cues[0].text, "\"مرحباً بكم\"") == 0);
+    assert(strcmp(st.cues[1].text, "x < 5 and <3 {plain} OK") == 0);
+    /* Verify equal start time tie-breaks by end time */
+    assert(strcmp(st.cues[2].text, "Shorter") == 0);
+    assert(strcmp(st.cues[3].text, "Longer") == 0);
+    subs_clear(&st);
+
+    /* 2. arabic_shape_line_utf8(): contractions like It's 2025 / Don't stay LTR inside Arabic lines */
+    char shaped[256];
+    assert(arabic_shape_line_utf8("فيلم It's 2025 رائع", shaped, sizeof(shaped)) == 1);
+    assert(strstr(shaped, "It's 2025") != NULL);
+
+    assert(arabic_shape_line_utf8("قال Don't stop الآن", shaped, sizeof(shaped)) == 1);
+    assert(strstr(shaped, "Don't stop") != NULL);
+
+    assert(arabic_shape_line_utf8("فيلم It\xE2\x80\x99s 2025 رائع", shaped, sizeof(shaped)) == 1);
+    assert(strstr(shaped, "It\xE2\x80\x99s 2025") != NULL);
+
+    /* 3. fuzzy_normalize_utf8(): strips U+200F / U+200B and normalizes U+00A0 to ASCII space */
+    char norm[128];
+    fuzzy_normalize_utf8("\xE2\x80\x8Fسبايدر\xC2\xA0مان\xE2\x80\x8B", norm, sizeof(norm));
+    assert(strcmp(norm, "سبايدر مان") == 0);
+    fuzzy_normalize_utf8("\xE2\x80\x8F" "Breaking" "\xC2\xA0\xE2\x80\x8B" "Bad", norm, sizeof(norm));
+    assert(strcmp(norm, "breaking bad") == 0);
+
+    printf("  PASS: v0.4.6 numeric HTML entities, tag hardening, BiDi contractions, and fuzzy BiDi/NBSP normalization\n");
+}
+
+static int is_valid_utf8_str(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p < 0x80) {
+            p++;
+        } else if ((*p & 0xE0) == 0xC0) {
+            if ((p[1] & 0xC0) != 0x80) return 0;
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
+            p += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_v046_player_and_stream_hardening(void) {
+    /* 1. UTF-8-safe subtitle label truncation (unique >63B and duplicate >50B with multibyte Arabic/emoji) */
+    const char *raw_subs[4] = {
+        "الترجمة العربية الكاملة والمعدلة للفيلم مع تفاصيل إضافية طويلة جداً للغاية",
+        "الترجمة العربية المكررة الطويلة جداً لاختبار الترقيم التلقائي",
+        "الترجمة العربية المكررة الطويلة جداً لاختبار الترقيم التلقائي",
+        "English 🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬🎬"
+    };
+    char fmt_subs[4][64];
+    pui_format_sub_labels(raw_subs, 4, fmt_subs);
+    for (int i = 0; i < 4; i++) {
+        assert(strlen(fmt_subs[i]) < 64);
+        assert(is_valid_utf8_str(fmt_subs[i]));
+    }
+    /* Duplicates must keep clean " 1" and " 2" suffixes without splitting UTF-8 codepoints */
+    assert(strlen(fmt_subs[1]) >= 2 && strcmp(fmt_subs[1] + strlen(fmt_subs[1]) - 2, " 1") == 0);
+    assert(strlen(fmt_subs[2]) >= 2 && strcmp(fmt_subs[2] + strlen(fmt_subs[2]) - 2, " 2") == 0);
+
+    /* 2. pui_skip_intro_btn_rect(0) clearance above large bottom subtitles (y=816..890) */
+    SDL_Rect r_no_osd = pui_skip_intro_btn_rect(0);
+    SDL_Rect r_osd = pui_skip_intro_btn_rect(1);
+    assert(r_no_osd.y >= 800 && r_no_osd.y + r_no_osd.h <= 900);
+    assert(r_no_osd.y == 816 && r_no_osd.y + r_no_osd.h == 890);
+    assert(r_osd.y == 736 && r_osd.y + r_osd.h <= r_no_osd.y);
+
+    /* 3. Quality resolution parsing: "4K"/"4k" -> 2160 ("2160p"), numeric 1080 -> 1080 ("1080p") */
+    char lbl[32];
+    cJSON *j_4k_up = cJSON_Parse("{\"resolution\":\"4K\"}");
+    cJSON *j_4k_lo = cJSON_Parse("{\"resolution\":\"4k\"}");
+    cJSON *j_2160  = cJSON_Parse("{\"resolution\":\"2160p\"}");
+    cJSON *j_num   = cJSON_Parse("{\"resolution\":1080}");
+    cJSON *j_720   = cJSON_Parse("{\"resolution\":720}");
+    cJSON *j_hd    = cJSON_Parse("{\"resolution\":\"HD\"}");
+    cJSON *j_empty = cJSON_Parse("{}");
+    assert(j_4k_up && j_4k_lo && j_2160 && j_num && j_720 && j_hd && j_empty);
+
+    assert(catalog_parse_resolution(j_4k_up, "resolution", lbl, sizeof(lbl)) == 2160);
+    assert(strcmp(lbl, "2160p") == 0);
+    assert(catalog_parse_resolution(j_4k_lo, "resolution", lbl, sizeof(lbl)) == 2160);
+    assert(strcmp(lbl, "2160p") == 0);
+    assert(catalog_parse_resolution(j_2160, "resolution", lbl, sizeof(lbl)) == 2160);
+    assert(strcmp(lbl, "2160p") == 0);
+    assert(catalog_parse_resolution(j_num, "resolution", lbl, sizeof(lbl)) == 1080);
+    assert(strcmp(lbl, "1080p") == 0);
+    assert(catalog_parse_resolution(j_720, "resolution", lbl, sizeof(lbl)) == 720);
+    assert(strcmp(lbl, "720p") == 0);
+    assert(catalog_parse_resolution(j_hd, "resolution", lbl, sizeof(lbl)) == 0);
+    assert(strcmp(lbl, "HD") == 0);
+    assert(catalog_parse_resolution(j_empty, "resolution", lbl, sizeof(lbl)) == 0);
+    assert(strcmp(lbl, "HD") == 0);
+
+    int sc_4k_up = catalog_score_stream_quality("4K", "https://cdn.example/v.mp4", "mp4");
+    int sc_4k_lo = catalog_score_stream_quality("4k", "https://cdn.example/v.mp4", "mp4");
+    int sc_2160  = catalog_score_stream_quality("2160p", "https://cdn.example/v.mp4", "mp4");
+    int sc_1080  = catalog_score_stream_quality("1080p", "https://cdn.example/v.mp4", "mp4");
+    int sc_480   = catalog_score_stream_quality("480p", "https://cdn.example/v.mp4", "mp4");
+    assert(sc_4k_up == sc_4k_lo && sc_4k_up == sc_2160 && sc_4k_up == 350);
+    assert(sc_1080 == 450 && sc_4k_up > sc_480);
+
+    cJSON_Delete(j_4k_up);
+    cJSON_Delete(j_4k_lo);
+    cJSON_Delete(j_2160);
+    cJSON_Delete(j_num);
+    cJSON_Delete(j_720);
+    cJSON_Delete(j_hd);
+    cJSON_Delete(j_empty);
+
+    printf("  PASS: v0.4.6 UTF-8-safe truncation, Skip Intro subtitle clearance, and 4K/numeric resolution parsing\n");
+}
+
+static void test_v100_regression_fixes(void) {
+    /* 1-3. Non-standard height stream scoring must never beat 720p/1080p */
+    assert(catalog_score_stream_quality("360p", "https://x/v.mp4", "mp4") <
+           catalog_score_stream_quality("720p", "https://x/v.mp4", "mp4"));
+    assert(catalog_score_stream_quality("540p", "https://x/v.mp4", "mp4") <
+           catalog_score_stream_quality("1080p", "https://x/v.mp4", "mp4"));
+    assert(catalog_score_stream_quality("1440p", "https://x/v.mp4", "mp4") <
+           catalog_score_stream_quality("1080p", "https://x/v.mp4", "mp4"));
+
+    /* 4. series_detail_filter_episodes() with out-of-bounds active_season_idx=99 clamps to season 0 */
+    SeriesDetailState sd;
+    memset(&sd, 0, sizeof(sd));
+    catalog_list_init(&sd.episodes);
+    CatalogItem e1 = { .id = "s1e1", .title = "Ep 1", .kind = 1, .season_num = 1, .episode_num = 1 };
+    CatalogItem e2 = { .id = "s2e1", .title = "Ep 1", .kind = 1, .season_num = 2, .episode_num = 1 };
+    catalog_list_push_dedup(&sd.episodes, &e1);
+    catalog_list_push_dedup(&sd.episodes, &e2);
+    series_detail_rebuild_seasons(&sd);
+    sd.active_season_idx = 99;
+    int idxs[8];
+    int n = series_detail_filter_episodes(&sd, idxs, 8);
+    assert(n == 1 && strcmp(sd.episodes.items[idxs[0]].id, "s1e1") == 0);
+    catalog_list_free(&sd.episodes);
+
+    /* 5. fuzzy_normalize_utf8() keeps text following 4-byte UTF-8 emojis */
+    char norm[128];
+    fuzzy_normalize_utf8("🎬 Spider Man", norm, sizeof(norm));
+    assert(strstr(norm, "spider man") != NULL);
+
+    /* 6. subs_load_bytes() strips >48-char HTML tags and parses whole-second timestamps without ms */
+    const char *srt =
+        "1\r\n"
+        "00:00:01 --> 00:00:03\r\n"
+        "<font color=\"#ffffff\" size=\"24\" face=\"Noto Sans Arabic\">Hi</font>\r\n\r\n";
+    SubtitleTrack st;
+    subs_init(&st);
+    assert(subs_load_bytes(&st, (const unsigned char *)srt, strlen(srt)) == 1);
+    assert(strcmp(st.cues[0].text, "Hi") == 0);
+    assert(st.cues[0].start == 1.0 && st.cues[0].end == 3.0);
+    subs_clear(&st);
+
+    /* 7. arabic_shape_line_utf8() on non-Arabic 4-byte emojis truncates safely without splitting UTF-8 */
+    char tiny_buf[6];
+    assert(arabic_shape_line_utf8("🎬🎬🎬", tiny_buf, sizeof(tiny_buf)) == 0);
+    assert(is_valid_utf8_str(tiny_buf) == 1);
+    assert(strlen(tiny_buf) == 4);
+
+    printf("  PASS: v1.0.0 stream scoring, season bounds, 4-byte fuzzy/truncation, and subtitle tag/ts regression tests\n");
+}
+
+int main(void) {
+    printf("Running native C unit tests (ASan + UBSan)...\n");
+    test_arabic_shaping();
+    test_cp1256_and_ttf_glyphs();
+    test_progress_persistence();
+    test_player_ui_layout_and_scroll();
+    test_continue_watching_and_fuzzy_search();
+    test_growable_catalog_and_seasons();
+    test_subtitle_millisecond_parsing();
+    test_settings_persistence_and_sanitize();
+    test_phase1_api_parsers();
+    test_phase2_player_controls_and_cross_season();
+    test_phase3_discovery_and_nav();
+    test_search_bilingual_and_stable_sort();
+    test_subtitle_sanitize_and_glyph_guard();
+    test_sidebar_no_categories();
+    test_v046_hardening_and_edge_cases();
+    test_v046_player_and_stream_hardening();
+    test_v100_regression_fixes();
+    printf("All native C unit tests passed cleanly.\n");
+    return 0;
+}

@@ -1,0 +1,69 @@
+name: Build webOS IPK
+
+on:
+  workflow_dispatch:
+    inputs:
+      ndk_url:
+        description: "Direct URL to webOS ARMv7 NDK (.tar.gz / .tar.xz)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Normalize script line endings
+        run: sed -i 's/\r$//' scripts/build-arm.sh
+
+      - name: Run native host unit tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev file
+          gcc -O1 -g -fsanitize=address,undefined -Wall -Wextra \
+            -Wno-unused-function -Wno-unused-parameter -DCINEMANA_HOST_TEST \
+            -I/usr/include/SDL2 -Isrc -Ithird_party \
+            scripts/test-native.c src/arabic.c src/progress.c src/settings.c \
+            src/subtitles.c src/player_ui.c src/home_ui.c src/catalog.c \
+            src/search_fuzzy.c third_party/cJSON.c -lm -o /tmp/test-native
+          /tmp/test-native
+
+      - name: Install ares-package
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: npm install -g @webos-tools/cli
+
+      - name: Download webOS ARM NDK & Build IPK
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          WEBOS_NDK_URL: ${{ inputs.ndk_url || vars.WEBOS_NDK_URL || 'https://github.com/openlgtv/buildroot-nc4/releases/latest/download/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz' }}
+        run: |
+          mkdir -p "$HOME/webos-ndk"
+          curl -fsSL "$WEBOS_NDK_URL" -o /tmp/webos-ndk.tar
+          tar -xf /tmp/webos-ndk.tar -C "$HOME/webos-ndk"
+          GCC_PATH="$(find "$HOME/webos-ndk" -name 'arm-webos-linux-gnueabi-gcc' | head -n 1)"
+          if [ -z "$GCC_PATH" ]; then
+            echo "arm-webos-linux-gnueabi-gcc not found inside extracted archive."
+            exit 1
+          fi
+          export WEBOS_NDK="$(dirname "$(dirname "$GCC_PATH")")"
+          if [ -x "$WEBOS_NDK/relocate-sdk.sh" ]; then
+            (cd "$WEBOS_NDK" && ./relocate-sdk.sh)
+          fi
+          bash scripts/build-arm.sh
+
+      - name: Upload IPK artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinemana-native-ipk
+          path: dist/*.ipk

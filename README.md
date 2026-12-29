@@ -1,0 +1,48 @@
+# Cinemana C (LG webOS 5.6 Native App)
+
+تطبيق **سينمانا الأصلي (Native)** مكتوب بلغة **C + SDL2** لأجهزة تلفزيون **LG webOS 5.6** (ARMv7)، مع تشغيل فيديو عتادي مباشر عبر `uMediaClient`، وترجمة عربية مضبوطة بالتشكيل والاتجاه (RTL)، وواجهة سريعة وخفيفة للريموت والماجك بوينتر.
+
+## التثبيت عبر Homebrew Channel
+
+أضف رابط المستودع التالي داخل **Homebrew Channel ← Settings ← Add repository** على تلفزيون LG:
+
+```
+https://haidersameron.github.io/cinemana-tv/apps.json
+```
+
+- **معرّف التطبيق (App ID):** `com.cinemana.c`
+- **الاسم على التلفزيون:** `Cinemana C`
+- **التحميل المباشر (GitHub Pages):** https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.0.0_arm.ipk
+- **التحميل المباشر (GitHub Raw):** https://github.com/haidersameron/cinemana-tv/raw/main/releases/Cinemana-C-1.0.0_arm.ipk
+
+## الإصدارات (Releases)
+
+| الإصدار | الملف | أبرز المميزات |
+| :--- | :--- | :--- |
+| **Cinemana C 1.0.0** (الأحدث) | [`Cinemana-C-1.0.0_arm.ipk`](releases/Cinemana-C-1.0.0_arm.ipk) | الإصدار النهائي المستقر (`com.cinemana.c`): إصلاح تقييم الدقات غير القياسية (`360p`/`540p`/`1440p`) وفحص حدود فهرس المواسم، حماية `uMediaServer` من تجمّد التقديم المتسارع وتمرير تحديث نافذة الفيديو للخيط الرئيسي مع قفل `g_bus_lock`، حماية `http.c` من سباق الإغلاق وتقييد بروتوكولات إعادة التوجيه بـ HTTP/HTTPS، منع قنابل فك ضغط البوسترات وإلغاء polling عبر `pthread_cond_t`، دعم الإيموجي رباعي البايت في البحث والاقتطاع الآمن لـ UTF-8، فحص أوسع لوسوم الترجمة ودعم التوقيت بدون ميلي ثانية، تسريع رسم النصوص العربية بالكاش قبل التشبيك وظل قابل للفصل (2-pass)، وطرد LRU لكاش الأشكال الدائرية. |
+
+## هيكل المشروع
+
+- `src/` — الكود المصدري الكامل بلغة C (`-std=gnu11`):
+  - `main.c` — حلقة الأحداث، خيوط الشبكة، التمرير اللانهائي، وكاش البوسترات (`pthread_cond_t`).
+  - `catalog.h` / `catalog.c` — القوائم القابلة للنمو (`CatalogList`) وتجميع المواسم والحلقات ومحللات بيانات API.
+  - `settings.h` / `settings.c` — حفظ واسترجاع إعدادات التطبيق محلياً بشكل ذري.
+  - `home_ui.h` / `home_ui.c` — القائمة الجانبية (الرئيسية، البحث، الإعدادات)، الرئيسية، الشبكات، والتفاصيل.
+  - `player_ui.h` / `player_ui.c` — واجهة المشغّل (1080p بتقنية SDF، كاش دوائر LRU، درج الحلقات والجودة والترجمة).
+  - `video_webos.h` / `video_webos.c` — تشغيل الفيديو العتادي عبر webOS `uMediaServer` وقفل Luna الآمن للخيوط.
+  - `subtitles.h` / `subtitles.c` — تحميل وتحليل ورسم الترجمة (SRT / VTT / ASS / CP1256).
+  - `arabic.h` / `arabic.c` و `text.h` / `text.c` — تشبيك الحروف العربية، BiDi، واقتطاع UTF-8 الآمن، ورسم الخطوط بـ `stb_truetype`.
+  - `search_fuzzy.h` / `search_fuzzy.c` — تطبيع النصوص العربية والإنجليزية والبحث المتسامح مع الأخطاء.
+  - `progress.h` / `progress.c` — حفظ تقدم المشاهدة وسجل متابعة المشاهدة.
+  - `http.h` / `http.c` — عميل HTTP/TLS مقيد بـ HTTP/HTTPS مع إعادة استخدام الاتصالات وشهادات CA المدمجة.
+- `assets/` — خطوط Noto Sans Arabic، أيقونات التطبيق، وشهادات `cacert.pem`.
+- `scripts/` — سكربت البناء المتقاطع (`build-arm.sh`)، مولد مستودع Homebrew (`build-hbchannel-repo.py`)، واختبارات المضيف (`test-native.c`).
+- `releases/` — حزم الـ IPK الجاهزة للتثبيت على تلفزيون LG webOS.
+- `docs/` — مستودع Homebrew Channel المنشور عبر GitHub Pages.
+
+## البناء والاختبار
+
+```bash
+# بناء حزمة ARMv7 IPK لتلفزيون LG webOS 5.6
+bash scripts/build-arm.sh
+```
