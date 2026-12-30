@@ -682,16 +682,16 @@ static SDL_Texture *fx_sheen_v_tex(SDL_Renderer *ren) {
     return g_fx.sheen_v;
 }
 
-/* Pre-baked 64x32 rounded top sheen caps (left half=TL quarter-circle, right half=TR quarter-circle) */
+/* Pre-baked 128x64 rounded top sheen caps (left half=TL quarter-circle, right half=TR quarter-circle) */
 static SDL_Texture *fx_sheen_cap_tex(SDL_Renderer *ren, int full_fade) {
     fx_ensure(ren);
     SDL_Texture **slot = full_fade ? &g_fx.sheen_cap_pill : &g_fx.sheen_cap_card;
     if (*slot) return *slot;
 
-    const int R = 32;
+    const int R = 64;
     const int W = R * 2;
     const int H = R;
-    uint32_t px[64 * 32];
+    uint32_t px[128 * 64];
     memset(px, 0, sizeof(px));
 
     for (int y = 0; y < H; y++) {
@@ -712,16 +712,16 @@ static SDL_Texture *fx_sheen_cap_tex(SDL_Renderer *ren, int full_fade) {
     return *slot;
 }
 
-/* Pre-baked 64x64 Gaussian-feathered 9-slice drop shadow (replaces 4x ui_fill_rounded_rect) */
+/* Pre-baked 128x128 Gaussian-feathered 9-slice drop shadow (replaces 4x ui_fill_rounded_rect) */
 static SDL_Texture *fx_shadow_9s_tex(SDL_Renderer *ren) {
     fx_ensure(ren);
     if (g_fx.shadow_9s) return g_fx.shadow_9s;
 
-    const int sz = 64;
-    const float half = 32.0f;
-    const float box_half = 12.0f;
-    const float feather = 18.0f;
-    uint32_t px[64 * 64];
+    const int sz = 128;
+    const float half = 64.0f;
+    const float box_half = 24.0f;
+    const float feather = 36.0f;
+    uint32_t px[128 * 128];
 
     for (int y = 0; y < sz; y++) {
         float py = fabsf(((float)y + 0.5f) - half);
@@ -791,9 +791,9 @@ static void fx_draw_feathered_shadow(SDL_Renderer *ren, SDL_Rect r, int radius, 
 
     SDL_SetTextureAlphaMod(stex, alpha);
 
-    /* Source 9-slice split of 64x64 texture: [0..28] corner, [28..36] center, [36..64] corner */
-    const int sc = 28;
-    const int sm = 8;
+    /* Source 9-slice split of 128x128 texture: [0..56] corner, [56..72] center, [72..128] corner */
+    const int sc = 56;
+    const int sm = 16;
     int mw = o.w - corner * 2;
     int mh = o.h - corner * 2;
 
@@ -845,8 +845,8 @@ static void fx_draw_rounded_top_sheen(SDL_Renderer *ren, SDL_Rect r, int radius,
         if (cap && cap_w >= 2) {
             SDL_SetTextureColorMod(cap, 255, 255, 255);
             SDL_SetTextureAlphaMod(cap, top_alpha);
-            SDL_Rect sl = { 0, 0, 32, 32 };
-            SDL_Rect sr = { 32, 0, 32, 32 };
+            SDL_Rect sl = { 0, 0, 64, 64 };
+            SDL_Rect sr = { 64, 0, 64, 64 };
             SDL_Rect dl = { r.x + 1, r.y + 1, cap_w, sh_h };
             SDL_Rect dr = { r.x + r.w - radius, r.y + 1, cap_w, sh_h };
             SDL_RenderCopy(ren, cap, &sl, &dl);
@@ -865,8 +865,8 @@ static void fx_draw_rounded_top_sheen(SDL_Renderer *ren, SDL_Rect r, int radius,
         if (cap && cap_w >= 2) {
             SDL_SetTextureColorMod(cap, 255, 255, 255);
             SDL_SetTextureAlphaMod(cap, top_alpha);
-            SDL_Rect sl = { 0, 0, 32, 32 };
-            SDL_Rect sr = { 32, 0, 32, 32 };
+            SDL_Rect sl = { 0, 0, 64, 64 };
+            SDL_Rect sr = { 64, 0, 64, 64 };
             SDL_Rect dl = { r.x + 1, r.y + 1, cap_w, cap_h };
             SDL_Rect dr = { r.x + r.w - radius, r.y + 1, cap_w, cap_h };
             SDL_RenderCopy(ren, cap, &sl, &dl);
@@ -1031,10 +1031,10 @@ void ui_fx_draw_vscrim(SDL_Renderer *ren, SDL_Rect r, SDL_Color col, int top_to_
 static SDL_Texture *fx_scrim_bot_cap_tex(SDL_Renderer *ren) {
     fx_ensure(ren);
     if (g_fx.scrim_bot_cap) return g_fx.scrim_bot_cap;
-    const int R = 32;
+    const int R = 64;
     const int W = R * 2;
     const int H = R;
-    uint32_t px[64 * 32];
+    uint32_t px[128 * 64];
     memset(px, 0, sizeof(px));
     for (int y = 0; y < H; y++) {
         float dy = ((float)y + 0.5f);
@@ -1071,8 +1071,8 @@ void ui_fx_draw_rounded_bottom_scrim(SDL_Renderer *ren, SDL_Rect card_r, int rad
     if (cap && radius >= 2) {
         SDL_SetTextureColorMod(cap, col.r, col.g, col.b);
         SDL_SetTextureAlphaMod(cap, col.a);
-        SDL_Rect sl = { 0, 0, 32, 32 };
-        SDL_Rect sr = { 32, 0, 32, 32 };
+        SDL_Rect sl = { 0, 0, 64, 64 };
+        SDL_Rect sr = { 64, 0, 64, 64 };
         SDL_Rect dl = { card_r.x, bot_y, radius, radius };
         SDL_Rect dr = { card_r.x + card_r.w - radius, bot_y, radius, radius };
         SDL_RenderCopy(ren, cap, &sl, &dl);
@@ -1270,7 +1270,7 @@ void ui_fx_draw_icon(SDL_Renderer *ren, UiIconId id, int cx, int cy, int size, S
     if (!ren || id < 0 || id >= UI_ICON_COUNT || size <= 0 || col.a == 0) return;
     fx_ensure(ren);
     if (!g_fx.icons[id]) {
-        const int tsz = 96;
+        const int tsz = 160;
         float half = (float)tsz * 0.5f;
         uint32_t *px = (uint32_t *)calloc((size_t)tsz * (size_t)tsz, sizeof(uint32_t));
         if (px) {

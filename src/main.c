@@ -60,7 +60,6 @@ static int     g_input_pending = 0;
 static double  g_fps = 0.0;
 static double  g_rss_mb = 0.0;
 static double  g_peak_mb = 0.0;
-static int     g_show_hud = 0;
 static int     g_app_background = 0;
 static FILE   *g_bench_log = NULL;
 
@@ -556,7 +555,7 @@ int main(int argc, char *argv[]) {
         disp_h = mode.h;
     }
 
-    Uint32 win_flags = smoke_frames > 0 ? SDL_WINDOW_HIDDEN : SDL_WINDOW_FULLSCREEN;
+    Uint32 win_flags = smoke_frames > 0 ? SDL_WINDOW_HIDDEN : (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI);
 #ifndef CINEMANA_WEBOS
     if (smoke_frames == 0) {
         win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
@@ -589,11 +588,13 @@ int main(int argc, char *argv[]) {
     int win_w = 0, win_h = 0, out_w = 0, out_h = 0;
     SDL_GetWindowSize(win, &win_w, &win_h);
     SDL_GetRendererOutputSize(ren, &out_w, &out_h);
+    float dpi = (out_w > 1920) ? ((float)out_w / 1920.0f) : 1.0f;
+    if (dpi > 2.0f) dpi = 2.0f;
     {
         char dmsg[160];
         snprintf(dmsg, sizeof(dmsg),
-                 "Display: window=%dx%d renderer_output=%dx%d logical=1920x1080",
-                 win_w, win_h, out_w, out_h);
+                 "Display: window=%dx%d renderer_output=%dx%d logical=1920x1080 dpi=%.2f",
+                 win_w, win_h, out_w, out_h, dpi);
         fprintf(stderr, "[display] %s\n", dmsg);
         bench_log(dmsg);
     }
@@ -608,6 +609,8 @@ int main(int argc, char *argv[]) {
     resolve_asset_path(exe_dir, "cacert.pem", ca_path, sizeof(ca_path));
 
     TextEngine *te = text_engine_create_multi(ren, font_reg, font_med, font_bold);
+    text_engine_set_scale(te, dpi);
+    pui_gfx_set_scale(dpi);
     http_global_init(ca_path);
     progress_init(NULL);
     settings_init(NULL);
@@ -617,7 +620,6 @@ int main(int argc, char *argv[]) {
         settings_get(&boot_cfg);
         g_subs.enabled = boot_cfg.sub_enabled;
         g_subs.font_size_level = boot_cfg.sub_size_level;
-        g_show_hud = boot_cfg.show_dev_hud;
     }
 
     api_data_init(&g_data);
@@ -746,7 +748,6 @@ int main(int argc, char *argv[]) {
     uint32_t last_prog_gen = progress_generation();
     int64_t last_input_ms = util_now_mono_ms();
     int64_t last_idle_prefetch_ms = 0;
-    int64_t last_hud_draw_ms = 0;
     int64_t mem_t0 = 0;
     int64_t fps_t0 = last_input_ms, last_frame_ms = last_input_ms;
     int fps_frames = 0, total_frames = 0;
@@ -868,6 +869,12 @@ int main(int argc, char *argv[]) {
         }
 
         while (have_ev) {
+            if (g_app_background && (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN ||
+                                     ev.type == SDL_MOUSEWHEEL || ev.type == SDL_KEYDOWN ||
+                                     ev.type == SDL_TEXTINPUT)) {
+                g_app_background = 0;
+                needs_redraw = 1;
+            }
             if (ev.type == SDL_QUIT) {
                 if (mode_player) save_active_progress_meta(playing_id, playing_title, playing_poster, playing_year, playing_kind);
                 running = 0;
@@ -875,8 +882,7 @@ int main(int argc, char *argv[]) {
             }
             if (ev.type == SDL_APP_WILLENTERBACKGROUND || ev.type == SDL_APP_DIDENTERBACKGROUND ||
                 (ev.type == SDL_WINDOWEVENT && (ev.window.event == SDL_WINDOWEVENT_HIDDEN ||
-                                                ev.window.event == SDL_WINDOWEVENT_MINIMIZED ||
-                                                ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST))) {
+                                                ev.window.event == SDL_WINDOWEVENT_MINIMIZED))) {
                 if (!g_app_background) {
                     g_app_background = 1;
                     if (mode_player) {
@@ -897,6 +903,12 @@ int main(int argc, char *argv[]) {
                 (ev.type == SDL_WINDOWEVENT && (ev.window.event == SDL_WINDOWEVENT_SHOWN ||
                                                 ev.window.event == SDL_WINDOWEVENT_RESTORED ||
                                                 ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED))) {
+                if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED &&
+                    search_ime_active && !SDL_IsTextInputActive()) {
+                    search_ime_active = 0;
+                    search_editing[0] = '\0';
+                    needs_redraw = 1;
+                }
                 if (g_app_background) {
                     g_app_background = 0;
                     needs_redraw = 1;
@@ -1005,7 +1017,7 @@ int main(int argc, char *argv[]) {
             int popup_items = pui_popup_item_count(&pui_hit);
 
             if (ev.type == SDL_MOUSEMOTION) {
-                if (!ui_ptr_on_motion(&ptr_ctrl, ev.motion.x, ev.motion.y, now_ms, mode_player)) {
+                if (!ui_ptr_on_motion(&ptr_ctrl, ev.motion.x, ev.motion.y, now_ms, (mode_player || search_ime_active))) {
                     have_ev = SDL_PollEvent(&ev);
                     continue;
                 }
@@ -1142,10 +1154,17 @@ int main(int argc, char *argv[]) {
                             home_col[next_row] = hui_unfold_carry_col(&hui_hit, home_stage_row, home_col[home_stage_row], next_row);
                             home_stage_row = next_row;
                         }
-                    } else if (active_screen == HUI_SCREEN_SEARCH && nav.srch_count > 0) {
-                        search_zone = 2;
-                        if (ev.wheel.y < 0) { search_sel_idx += 5; if (search_sel_idx >= nav.srch_count) search_sel_idx = nav.srch_count - 1; }
-                        else if (ev.wheel.y > 0) { search_sel_idx -= 5; if (search_sel_idx < 0) search_sel_idx = 0; }
+                    } else if (active_screen == HUI_SCREEN_SEARCH) {
+                        if (search_ime_active) {
+                            SDL_StopTextInput();
+                            search_ime_active = 0;
+                            search_editing[0] = '\0';
+                        }
+                        if (nav.srch_count > 0) {
+                            search_zone = 2;
+                            if (ev.wheel.y < 0) { search_sel_idx += 5; if (search_sel_idx >= nav.srch_count) search_sel_idx = nav.srch_count - 1; }
+                            else if (ev.wheel.y > 0) { search_sel_idx -= 5; if (search_sel_idx < 0) search_sel_idx = 0; }
+                        }
                     } else if (active_screen == HUI_SCREEN_COLLECTION_GRID && nav.col_count > 0) {
                         if (ev.wheel.y < 0) { col_sel += 5; if (col_sel >= nav.col_count) col_sel = nav.col_count - 1; }
                         else if (ev.wheel.y > 0) { col_sel -= 5; if (col_sel < 0) col_sel = 0; }
@@ -1336,9 +1355,14 @@ int main(int argc, char *argv[]) {
                             search_zone = 0; search_sub_col = 0;
                             SDL_Rect ir = hui_search_input_rect();
                             SDL_SetTextInputRect(&ir);
-                            SDL_StartTextInput();
+                            if (!SDL_IsTextInputActive()) SDL_StartTextInput();
                             search_ime_active = 1;
                         } else if (util_pt_in(ev.button.x, ev.button.y, hui_search_clear_rect())) {
+                            if (search_ime_active) {
+                                SDL_StopTextInput();
+                                search_ime_active = 0;
+                                search_editing[0] = '\0';
+                            }
                             search_zone = 0; search_sub_col = 1;
                             search_query[0] = '\0'; search_editing[0] = '\0'; search_debounce_ms = 0;
                             api_trigger_search_page("", search_filter, 1);
@@ -1351,16 +1375,20 @@ int main(int argc, char *argv[]) {
                                 search_zone = 1; search_sub_col = cf;
                                 search_filter = (HuiSearchFilter)cf;
                                 search_sel_idx = 0; search_scroll_y = 0.0f;
-                                if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; }
+                                if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
                                 if (search_query[0]) api_trigger_search_page(search_query, search_filter, 1);
                             } else {
                                 int ghit = hui_hit_test_search_grid(&hui_hit, ev.button.x, ev.button.y);
                                 if (ghit >= 0) {
-                                    if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; }
+                                    if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
                                     search_zone = 2; search_sel_idx = ghit;
                                     pthread_mutex_lock(&g_data.lock);
                                     if (ghit < g_data.search_list.count) { act_target = g_data.search_list.items[ghit]; want_activate = 1; }
                                     pthread_mutex_unlock(&g_data.lock);
+                                } else if (search_ime_active) {
+                                    SDL_StopTextInput();
+                                    search_ime_active = 0;
+                                    search_editing[0] = '\0';
                                 }
                             }
                         }
@@ -1370,8 +1398,7 @@ int main(int argc, char *argv[]) {
                             settings_sel = shit;
                             if (shit == 0) { g_subs.font_size_level = (g_subs.font_size_level + 1) % 3; settings_set_sub_size_level(g_subs.font_size_level); }
                             else if (shit == 1) { g_subs.enabled = !g_subs.enabled; settings_set_sub_enabled(g_subs.enabled); }
-                            else if (shit == 2) { g_show_hud = !g_show_hud; settings_set_show_dev_hud(g_show_hud); }
-                            else if (shit == 3) {
+                            else if (shit == 2) {
                                 progress_clear_all();
                                 pthread_mutex_lock(&g_data.lock);
                                 api_refresh_continue_watching_locked(&g_data);
@@ -1388,6 +1415,7 @@ int main(int argc, char *argv[]) {
 
                 if (sc == WEBOS_SCANCODE_CURSOR_SHOW) {
                     ptr_ctrl.active = 1; ptr_ctrl.tv_visible = 1; ptr_ctrl.last_motion_ms = now_ms;
+                    ptr_ctrl.anchor_armed = 0; ptr_ctrl.anchor_set = 0;
                     cursor_visible = 1; needs_redraw = 1;
                     have_ev = SDL_PollEvent(&ev);
                     continue;
@@ -1409,12 +1437,6 @@ int main(int argc, char *argv[]) {
                     running = 0;
                     break;
                 }
-                if (sc == WEBOS_SCANCODE_RED || kc == SDLK_i) {
-                    g_show_hud = !g_show_hud;
-                    settings_set_show_dev_hud(g_show_hud);
-                    have_ev = SDL_PollEvent(&ev);
-                    continue;
-                }
 
                 int is_back = (sc == WEBOS_SCANCODE_BACK || sc == SDL_SCANCODE_AC_BACK ||
                                kc == SDLK_ESCAPE || kc == SDLK_BACKSPACE || (int)kc == 461);
@@ -1431,17 +1453,7 @@ int main(int argc, char *argv[]) {
 
                     if (pui_popup != PUI_POPUP_NONE) {
                         osd_until_ms = now_ms + PUI_OSD_TIMEOUT_MS;
-                        int tc_cap = sub_track_count > PUI_MAX_SUB_TRACKS ? PUI_MAX_SUB_TRACKS : sub_track_count;
-                        int sync_row_idx = 4 + tc_cap;
-                        if (pui_popup == PUI_POPUP_SUBTITLES && pui_popup_sel == sync_row_idx &&
-                            (kc == SDLK_LEFT || kc == SDLK_RIGHT)) {
-                            g_subs.offset_sec += (kc == SDLK_RIGHT) ? 0.5 : -0.5;
-                            if (g_subs.offset_sec < -15.0) g_subs.offset_sec = -15.0;
-                            if (g_subs.offset_sec > 15.0) g_subs.offset_sec = 15.0;
-                            if (fabs(g_subs.offset_sec) < 0.05) g_subs.offset_sec = 0.0;
-                            snprintf(toast_msg, sizeof(toast_msg), "مزامنة الترجمة: %+.1f ث", g_subs.offset_sec);
-                            toast_until_ms = now_ms + 2000;
-                        } else if (pui_popup == PUI_POPUP_EPISODES && (kc == SDLK_LEFT || kc == SDLK_RIGHT)) {
+                        if (pui_popup == PUI_POPUP_EPISODES && (kc == SDLK_LEFT || kc == SDLK_RIGHT)) {
                             int new_sidx = drawer_season_idx + (kc == SDLK_LEFT ? 1 : -1);
                             if (new_sidx >= 0 && new_sidx < drawer_season_count) {
                                 drawer_season_idx = new_sidx;
@@ -1560,7 +1572,10 @@ int main(int argc, char *argv[]) {
                     }
                 } else {
                     int is_arrow = (kc == SDLK_UP || kc == SDLK_DOWN || kc == SDLK_LEFT || kc == SDLK_RIGHT);
-                    if (is_arrow) { ui_ptr_on_arrow_key(&ptr_ctrl, now_ms); cursor_visible = 0; }
+                    if (is_arrow && !(active_screen == HUI_SCREEN_SEARCH && search_ime_active)) {
+                        ui_ptr_on_arrow_key(&ptr_ctrl, now_ms);
+                        cursor_visible = 0;
+                    }
                     if (!(active_screen == HUI_SCREEN_SEARCH && search_ime_active) && is_ok_key(sc, kc)) {
                         if (!ui_ptr_dedupe_event(&ptr_ctrl, 0, now_ms)) {
                             have_ev = SDL_PollEvent(&ev);
@@ -1740,12 +1755,11 @@ int main(int argc, char *argv[]) {
                         else if (kc == SDLK_UP) {
                             if (settings_sel > 0) settings_sel--;
                             else { sidebar_focused = 1; sidebar_sel = 2; }
-                        } else if (kc == SDLK_DOWN && settings_sel < 3) settings_sel++;
+                        } else if (kc == SDLK_DOWN && settings_sel < 2) settings_sel++;
                         else if (is_ok_key(sc, kc)) {
                             if (settings_sel == 0) { g_subs.font_size_level = (g_subs.font_size_level + 1) % 3; settings_set_sub_size_level(g_subs.font_size_level); }
                             else if (settings_sel == 1) { g_subs.enabled = !g_subs.enabled; settings_set_sub_enabled(g_subs.enabled); }
-                            else if (settings_sel == 2) { g_show_hud = !g_show_hud; settings_set_show_dev_hud(g_show_hud); }
-                            else if (settings_sel == 3) {
+                            else if (settings_sel == 2) {
                                 progress_clear_all();
                                 pthread_mutex_lock(&g_data.lock);
                                 api_refresh_continue_watching_locked(&g_data);
@@ -2019,10 +2033,6 @@ int main(int argc, char *argv[]) {
                         settings_set_sub_size_level(g_subs.font_size_level);
                         snprintf(toast_msg, sizeof(toast_msg), "حجم الترجمة: %s", sub_size_label_ar(g_subs.font_size_level));
                         toast_until_ms = now_ms + 2200;
-                    } else if (activate_popup_item == size_base + 3) {
-                        g_subs.offset_sec = 0.0;
-                        snprintf(toast_msg, sizeof(toast_msg), "مزامنة الترجمة: 0.0 ث");
-                        toast_until_ms = now_ms + 2000;
                     }
                 } else if (pui_popup == PUI_POPUP_EPISODES && activate_popup_item < drawer_ep_count) {
                     pui_popup = PUI_POPUP_NONE;
@@ -2056,11 +2066,6 @@ int main(int argc, char *argv[]) {
                         settings_set_video_scale_mode(nm);
                         video_set_scale_mode(nm);
                         snprintf(toast_msg, sizeof(toast_msg), "عرض الفيديو: %s", nm == 1 ? "ملء الشاشة (تكبير)" : "ملاءمة طبيعية");
-                        toast_until_ms = now_ms + 2200;
-                    } else if (activate_popup_item == 4) {
-                        g_show_hud = !g_show_hud;
-                        settings_set_show_dev_hud(g_show_hud);
-                        snprintf(toast_msg, sizeof(toast_msg), "معلومات المطور: %s", g_show_hud ? "مفعّل" : "مخفي");
                         toast_until_ms = now_ms + 2200;
                     }
                 }
@@ -2409,12 +2414,12 @@ int main(int argc, char *argv[]) {
         }
 
         /* 3. Throttled /proc/self/status read + Safety Valve RSS guard + Async 5s progress save */
-        int64_t mem_interval = (g_show_hud || (!mode_player && active_screen == HUI_SCREEN_SETTINGS)) ? 500 : 2500;
+        int64_t mem_interval = (!mode_player && active_screen == HUI_SCREEN_SETTINGS) ? 500 : 2500;
         if (now_ms - mem_t0 >= mem_interval) {
             util_read_proc_memory(&g_rss_mb, &g_peak_mb);
             poster_cache_check_memory_pressure(g_rss_mb);
             mem_t0 = now_ms;
-            if (g_show_hud || (!mode_player && active_screen == HUI_SCREEN_SETTINGS)) needs_redraw = 1;
+            if (!mode_player && active_screen == HUI_SCREEN_SETTINGS) needs_redraw = 1;
         }
         if (mode_player && now_ms - last_prog_save_ms >= 5000) {
             save_active_progress_meta(playing_id, playing_title, playing_poster, playing_year, playing_kind);
@@ -2549,11 +2554,10 @@ int main(int argc, char *argv[]) {
                              vst.state == VIDEO_STATE_RECOVERING);
 
             /* Player Demand Rendering: when OSD is hidden & playing smoothly, only redraw when cue/state changes! */
-            int hud_tick = (g_show_hud && (now_ms - last_hud_draw_ms >= 500));
             int cur_p_sec = (int)vst.current_sec;
             int osd_sec_tick = ((show_osd || ren_show_next_ep) && vst.playing && cur_p_sec != last_p_sec);
             has_active_anim = p_spinner;
-            int must_draw_player = (needs_redraw || has_active_anim || smoke_frames > 0 || hud_tick ||
+            int must_draw_player = (needs_redraw || has_active_anim || smoke_frames > 0 ||
                                     osd_sec_tick ||
                                     sub_hash != last_sub_hash || show_osd != last_p_show_osd ||
                                     ren_show_skip_intro != last_p_skip || ren_show_next_ep != last_p_next ||
@@ -2570,7 +2574,6 @@ int main(int argc, char *argv[]) {
             last_p_toast = show_toast;
             last_p_seek_acc = show_seek_acc;
             last_p_sec = cur_p_sec;
-            if (hud_tick) last_hud_draw_ms = now_ms;
             needs_redraw = 0;
 
             if (pui_zone == PUI_ZONE_CENTER) {
@@ -2603,7 +2606,7 @@ int main(int argc, char *argv[]) {
             if (player_timeline_dragging && vst.duration_sec > 5.0) ui.vst.current_sec = player_scrub_sec;
             ui.stream_fetching = sf_ren; ui.stream_failed = sfail_ren; ui.stream_err = serr_ren;
             ui.sub_fetching = subf_ren; ui.sub_enabled = g_subs.enabled;
-            ui.sub_size_level = g_subs.font_size_level; ui.sub_offset_sec = g_subs.offset_sec;
+            ui.sub_size_level = g_subs.font_size_level;
             ui.sub_cue_count = g_subs.count;
             ui.is_series_ep = playing_is_series_ep;
             ui.has_prev_ep = ren_has_prev_ep; ui.has_next_ep = ren_has_next_ep;
@@ -2623,7 +2626,7 @@ int main(int argc, char *argv[]) {
             for (int qi = 0; qi < quality_count && qi < PUI_MAX_QUALITIES; qi++) ui.quality_labels[qi] = active_qualities[qi].label;
             ui.sub_track_count = sub_track_count; ui.cur_sub_track_idx = cur_sub_track_idx;
             for (int si = 0; si < sub_track_count && si < PUI_MAX_SUB_TRACKS; si++) ui.sub_track_labels[si] = active_sub_tracks[si].label;
-            ui.show_osd = show_osd; ui.show_dev_hud = g_show_hud;
+            ui.show_osd = show_osd;
             ui.total_ttff_ms = g_total_ttff_ms; ui.rss_mb = g_rss_mb; ui.fps = g_fps;
             ui.win_w = win_w; ui.win_h = win_h; ui.out_w = out_w; ui.out_h = out_h;
             ui.focus_zone = pui_zone; ui.focus_col = pui_col;
@@ -2985,7 +2988,6 @@ int main(int argc, char *argv[]) {
             hm.settings_sel = settings_sel;
             hm.sub_size_level = g_subs.font_size_level;
             hm.sub_enabled = g_subs.enabled;
-            hm.show_dev_hud = g_show_hud;
             hm.cw_saved_count = cw_saved_cnt;
             hm.win_w = win_w; hm.win_h = win_h; hm.out_w = out_w; hm.out_h = out_h;
             hm.rss_mb = g_rss_mb; hm.tex_mb = tex_mb_snap; hm.tex_count = tex_cnt_snap; hm.fps = g_fps;

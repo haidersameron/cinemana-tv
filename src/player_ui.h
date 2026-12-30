@@ -136,6 +136,7 @@ void pui_format_sub_labels(const char *const *raw_labels, int count, char out[][
 
 /* Render the full redesigned 1920x1080 Player OSD, 640px side panel, overlays, spinner, error, toast, and Dev HUD */
 void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m);
+void pui_gfx_set_scale(float scale);
 void pui_gfx_shutdown(void);
 
 /* Anti-aliased 9-slice rounded-rect primitives (zero SDL_RenderDrawLine/Point) */

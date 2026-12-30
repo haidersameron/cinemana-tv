@@ -58,6 +58,7 @@ struct TextEngine {
     size_t rgba_cap;
     unsigned char *glyph_buf;
     size_t glyph_cap;
+    float dpi_scale;
 };
 
 static uint64_t text_key_hash(int px_size, int weight, int shadow, const char *utf8) {
@@ -173,6 +174,7 @@ TextEngine *text_engine_create_multi(SDL_Renderer *renderer,
     TextEngine *te = (TextEngine *)calloc(1, sizeof(TextEngine));
     if (!te) return NULL;
     te->ren = renderer;
+    te->dpi_scale = 1.0f;
     for (int i = 0; i < TEXT_HASH_BUCKETS; i++) te->buckets[i] = -1;
 
     load_font_face(&te->faces[TEXT_WEIGHT_REGULAR], reg_path);
@@ -188,6 +190,16 @@ TextEngine *text_engine_create_multi(SDL_Renderer *renderer,
 
 TextEngine *text_engine_create(SDL_Renderer *renderer, const char *font_path) {
     return text_engine_create_multi(renderer, font_path, font_path, font_path);
+}
+
+void text_engine_set_scale(TextEngine *te, float scale) {
+    if (!te) return;
+    if (scale < 1.0f) scale = 1.0f;
+    if (scale > 2.0f) scale = 2.0f;
+    if (fabsf(te->dpi_scale - scale) > 0.01f) {
+        te->dpi_scale = scale;
+        text_engine_clear_cache(te);
+    }
 }
 
 static const stbtt_fontinfo *pick_font(const TextEngine *te, TextWeight w) {
@@ -284,26 +296,30 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
                                    int *out_vtop, int *out_vmid, int *out_line_h) {
     const stbtt_fontinfo *fi = te ? pick_font(te, weight) : NULL;
     if (!fi || !visual_utf8 || !*visual_utf8) return NULL;
-    if (px_size < 10) px_size = 10;
-    if (px_size > 140) px_size = 140;
+    float dpi = (te->dpi_scale >= 1.0f) ? te->dpi_scale : 1.0f;
+    int rpx = (int)roundf((float)px_size * dpi);
+    if (rpx < 10) rpx = 10;
+    if (rpx > 280) rpx = 280;
+    float max_tex_w = 1900.0f * dpi;
+    int max_tex_wi = (int)roundf(max_tex_w);
 
     /* Map true EM size to pixels so 52px Noto Sans Arabic is genuinely 52px em */
-    float scale = stbtt_ScaleForMappingEmToPixels(fi, (float)px_size);
+    float scale = stbtt_ScaleForMappingEmToPixels(fi, (float)rpx);
     int ascent = 0, descent = 0, line_gap = 0;
     stbtt_GetFontVMetrics(fi, &ascent, &descent, &line_gap);
 
-    int pad = shadow ? 5 : 2;
+    int pad = (int)roundf((shadow ? 5.0f : 2.0f) * dpi);
     int asc_px = (int)ceilf((float)ascent * scale);
     int desc_px = (int)ceilf((float)(-descent) * scale);
-    if (asc_px < px_size) asc_px = px_size;
-    if (desc_px < px_size / 3) desc_px = px_size / 3;
+    if (asc_px < rpx) asc_px = rpx;
+    if (desc_px < rpx / 3) desc_px = rpx / 3;
 
     int baseline = asc_px + 2;
     int tex_h = asc_px + desc_px + 6 + pad * 2;
-    int vtop = (pad + baseline) - (int)ceilf(0.84f * (float)px_size);
+    int vtop = (pad + baseline) - (int)ceilf(0.84f * (float)rpx);
     if (vtop < 0) vtop = 0;
-    int vmid = (pad + baseline) - (int)roundf(0.32f * (float)px_size);
-    int line_h = (int)ceilf(1.28f * (float)px_size);
+    int vmid = (pad + baseline) - (int)roundf(0.32f * (float)rpx);
+    int line_h = (int)ceilf(1.28f * (float)rpx);
 
     /* Single measurement pass storing all glyph metrics & subpixel boxes on stack */
     GlyphRun runs[260];
@@ -344,12 +360,12 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
         pen_x += (float)adv * scale;
         if (pen_x > max_x) max_x = pen_x;
         prev_glyph = g;
-        if (pen_x >= 1900.0f) break;
+        if (pen_x >= max_tex_w) break;
     }
 
     int total_w = (int)ceilf(max_x) + pad + 2;
     if (total_w <= pad * 2 + 2) return NULL;
-    if (total_w > 1900) total_w = 1900;
+    if (total_w > max_tex_wi) total_w = max_tex_wi;
 
     size_t pixels = (size_t)total_w * (size_t)tex_h;
     if (!ensure_u8_buf(&te->alpha_buf, &te->alpha_cap, pixels)) return NULL;
@@ -387,7 +403,7 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
     memset(rgba, 0, pixels * sizeof(uint32_t));
 
     if (shadow) {
-        int rad = (px_size >= 48) ? 3 : 2;
+        int rad = (int)roundf(((px_size >= 48) ? 3.0f : 2.0f) * dpi);
         if (!ensure_u8_buf(&te->tmp_buf, &te->tmp_cap, pixels)) return NULL;
         unsigned char *tmp_buf = te->tmp_buf;
         /* Separable 2-pass max-filter: horizontal alpha_buf -> tmp_buf */
@@ -534,27 +550,33 @@ static int text_draw_internal(TextEngine *te, const char *utf8, int x, int y_or_
     }
     entry->last_used = te->clock;
 
-    int draw_w = entry->w;
+    float dpi = (te->dpi_scale >= 1.0f) ? te->dpi_scale : 1.0f;
+    int max_w_px = (max_width > 0) ? (int)roundf((float)max_width * dpi) : 0;
     SDL_Rect src = { 0, 0, entry->w, entry->h };
-    if (max_width > 0 && draw_w > max_width) {
+    if (max_w_px > 0 && entry->w > max_w_px) {
         if (entry->is_rtl) {
-            src.x = entry->w - max_width;
+            src.x = entry->w - max_w_px;
         }
-        src.w = max_width;
-        draw_w = max_width;
+        src.w = max_w_px;
     }
+
+    int draw_w = (dpi > 1.01f) ? (int)roundf((float)src.w / dpi) : src.w;
+    int draw_h = (dpi > 1.01f) ? (int)roundf((float)entry->h / dpi) : entry->h;
+    int vtop_l = (dpi > 1.01f) ? (int)roundf((float)entry->visual_top / dpi) : entry->visual_top;
+    int vmid_l = (dpi > 1.01f) ? (int)roundf((float)entry->visual_mid / dpi) : entry->visual_mid;
+    int lh_l   = (dpi > 1.01f) ? (int)roundf((float)entry->line_h / dpi) : entry->line_h;
 
     int draw_x = x;
     if (align == TEXT_ALIGN_CENTER) draw_x = x - draw_w / 2;
     else if (align == TEXT_ALIGN_RIGHT) draw_x = x - draw_w;
 
-    int draw_y = center_y ? (y_or_cy - entry->visual_mid) : (y_or_cy - entry->visual_top);
+    int draw_y = center_y ? (y_or_cy - vmid_l) : (y_or_cy - vtop_l);
 
-    SDL_Rect dst = { draw_x, draw_y, draw_w, entry->h };
+    SDL_Rect dst = { draw_x, draw_y, draw_w, draw_h };
     SDL_SetTextureColorMod(entry->tex, color.r, color.g, color.b);
     SDL_SetTextureAlphaMod(entry->tex, color.a);
     SDL_RenderCopy(te->ren, entry->tex, &src, &dst);
-    return entry->line_h;
+    return lh_l;
 }
 
 int text_draw_w(TextEngine *te, const char *utf8, int x, int y,

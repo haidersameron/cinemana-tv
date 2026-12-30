@@ -411,7 +411,7 @@ int hui_hit_test_search_grid(const HuiModel *m, int mx, int my) {
 }
 
 int hui_hit_test_settings(int mx, int my) {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         if (util_pt_in(mx, my, hui_settings_row_rect(i))) return i;
     }
     return -1;
@@ -599,20 +599,42 @@ static void draw_poster_tex(SDL_Renderer *ren, SDL_Texture *tex, SDL_Rect r, Uin
     SDL_RenderCopy(ren, tex, NULL, &r);
 }
 
-/* 5-slice rounded clip used ONLY for the single active expanded Unfold unit backdrop */
-static void build_rounded_slices(SDL_Rect r, int rad, SDL_Rect slices[5]) {
+/* 16-slice rounded clip used ONLY for the single active expanded Unfold unit backdrop */
+static void build_rounded_slices(SDL_Rect r, int rad, SDL_Rect slices[16]) {
     if (rad < 2) rad = 2;
     if (rad > r.w / 2) rad = r.w / 2;
     if (rad > r.h / 2) rad = r.h / 2;
-    int m = (int)ceilf((float)rad * 0.35f);
-    if (m < 2) m = 2;
-    if (m >= rad) m = rad - 1;
 
-    slices[0] = (SDL_Rect){ r.x + rad, r.y + 2,         r.w - rad * 2, m - 2 };
-    slices[1] = (SDL_Rect){ r.x + m,   r.y + m,         r.w - m * 2,   rad - m };
-    slices[2] = (SDL_Rect){ r.x + 2,   r.y + rad,       r.w - 4,       r.h - rad * 2 };
-    slices[3] = (SDL_Rect){ r.x + m,   r.y + r.h - rad, r.w - m * 2,   rad - m };
-    slices[4] = (SDL_Rect){ r.x + rad, r.y + r.h - m,   r.w - rad * 2, m - 2 };
+    const int n_arc = 7; /* 7 top + 1 middle + 7 bottom (+1 empty slot = 16) */
+    int idx = 0;
+    for (int i = 0; i < n_arc; i++) {
+        int y0 = (rad * i) / n_arc;
+        int y1 = (rad * (i + 1)) / n_arc;
+        if (y1 <= y0) y1 = y0 + 1;
+        float dy = (float)rad - ((float)y0 + (float)y1) * 0.5f;
+        float root = (float)(rad * rad) - dy * dy;
+        int inset = rad - (int)roundf(root > 0.0f ? sqrtf(root) : 0.0f);
+        if (inset < 2) inset = 2;
+        int sh = y1 - y0;
+        int ty = r.y + y0;
+        if (i == 0) { ty += 2; sh = (sh > 2) ? (sh - 2) : 1; }
+        slices[idx++] = (SDL_Rect){ r.x + inset, ty, r.w - inset * 2, sh };
+    }
+    slices[idx++] = (SDL_Rect){ r.x + 2, r.y + rad, r.w - 4, r.h - rad * 2 };
+    for (int i = n_arc - 1; i >= 0; i--) {
+        int y0 = (rad * i) / n_arc;
+        int y1 = (rad * (i + 1)) / n_arc;
+        if (y1 <= y0) y1 = y0 + 1;
+        float dy = (float)rad - ((float)y0 + (float)y1) * 0.5f;
+        float root = (float)(rad * rad) - dy * dy;
+        int inset = rad - (int)roundf(root > 0.0f ? sqrtf(root) : 0.0f);
+        if (inset < 2) inset = 2;
+        int sh = y1 - y0;
+        int by = r.y + r.h - y1;
+        if (i == 0) { sh = (sh > 2) ? (sh - 2) : 1; }
+        slices[idx++] = (SDL_Rect){ r.x + inset, by, r.w - inset * 2, sh };
+    }
+    while (idx < 16) slices[idx++] = (SDL_Rect){ 0, 0, 0, 0 };
 }
 
 static void draw_rating_pill(SDL_Renderer *ren, TextEngine *te, SDL_Rect r,
@@ -815,9 +837,9 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
     };
 
     /* Clip frost_tex, dark/ambient overlays, art tint, and melt ramp for the single active unit */
-    SDL_Rect rslices[5];
+    SDL_Rect rslices[16];
     build_rounded_slices(r, rad, rslices);
-    for (int si = 0; si < 5; si++) {
+    for (int si = 0; si < 16; si++) {
         SDL_Rect sc = util_intersect_rect(rslices[si], row_clip);
         if (sc.w <= 0 || sc.h <= 0) continue;
         SDL_RenderSetClipRect(ren, &sc);
@@ -1620,13 +1642,12 @@ static void render_settings_screen(SDL_Renderer *ren, TextEngine *te, const HuiM
     static const char *const sz_names[3] = { "صغير (48)", "متوسط (60)", "كبير (72)" };
     int sz_idx = (m->sub_size_level >= 0 && m->sub_size_level <= 2) ? m->sub_size_level : 1;
 
-    char rows[4][128];
+    char rows[3][128];
     snprintf(rows[0], sizeof(rows[0]), "حجم الترجمة الافتراضي:   %s", sz_names[sz_idx]);
     snprintf(rows[1], sizeof(rows[1]), "تفعيل الترجمة تلقائياً:   %s", m->sub_enabled ? "مفعّلة" : "متوقفة");
-    snprintf(rows[2], sizeof(rows[2]), "معلومات المطور (HUD):   %s", m->show_dev_hud ? "مفعّل" : "مخفي");
-    snprintf(rows[3], sizeof(rows[3]), "مسح سجل متابعة المشاهدة   (%d)", m->cw_saved_count);
+    snprintf(rows[2], sizeof(rows[2]), "مسح سجل متابعة المشاهدة   (%d)", m->cw_saved_count);
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         SDL_Rect base_r = hui_settings_row_rect(i);
         int foc = (!m->sidebar_focused && m->settings_sel == i);
         SDL_Rect r = foc ? util_scale_rect_c(base_r, 1.03f) : base_r;

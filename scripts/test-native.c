@@ -191,7 +191,7 @@ static void test_player_ui_layout_and_scroll(void) {
     assert(box.w == 640 && box.h == 1080);
 
     int total_items = pui_popup_item_count(&m);
-    assert(total_items == 19); /* 1 Off + 14 tracks + 3 sizes + 1 sync offset */
+    assert(total_items == 18); /* 1 Off + 14 tracks + 3 sizes */
     int max_s = pui_popup_max_scroll(&m);
     assert(max_s > 0);
     int scrolled = pui_popup_ensure_visible(&m, total_items - 1, 0);
@@ -756,7 +756,7 @@ static void test_phase2_player_controls_and_cross_season(void) {
     PlayerUiModel pm;
     memset(&pm, 0, sizeof(pm));
     pm.popup = PUI_POPUP_SETTINGS;
-    assert(pui_popup_item_count(&pm) == 5);
+    assert(pui_popup_item_count(&pm) == 4);
     pm.popup = PUI_POPUP_EPISODES;
     pm.ep_count = 12;
     assert(pui_popup_item_count(&pm) == 12);

@@ -72,10 +72,31 @@ typedef struct {
 
 static struct {
     SDL_Renderer *ren;
+    float scale;
     CircleTexEntry circles[CIRCLE_CACHE_MAX];
     int circle_count;
     uint64_t circle_clock;
 } g_gfx = {0};
+
+static void gfx_clear_circles(void) {
+    for (int i = 0; i < g_gfx.circle_count; i++) {
+        if (g_gfx.circles[i].tex) {
+            SDL_DestroyTexture(g_gfx.circles[i].tex);
+            g_gfx.circles[i].tex = NULL;
+        }
+    }
+    g_gfx.circle_count = 0;
+    g_gfx.circle_clock = 0;
+}
+
+void pui_gfx_set_scale(float scale) {
+    if (scale < 1.0f) scale = 1.0f;
+    if (scale > 2.0f) scale = 2.0f;
+    if (fabsf(g_gfx.scale - scale) > 0.01f) {
+        g_gfx.scale = scale;
+        gfx_clear_circles();
+    }
+}
 
 void pui_gfx_shutdown(void) {
     for (int i = 0; i < g_gfx.circle_count; i++) {
@@ -86,8 +107,10 @@ void pui_gfx_shutdown(void) {
 
 static void gfx_ensure_renderer(SDL_Renderer *ren) {
     if (g_gfx.ren != ren) {
+        float keep_scale = g_gfx.scale;
         pui_gfx_shutdown();
         g_gfx.ren = ren;
+        g_gfx.scale = (keep_scale >= 1.0f) ? keep_scale : 1.0f;
     }
 }
 
@@ -105,6 +128,7 @@ static const CircleTexEntry *get_circle_tex(SDL_Renderer *ren, int radius, int t
     if (radius < 1) radius = 1;
     if (thickness < 0) thickness = 0;
     gfx_ensure_renderer(ren);
+    float s = (g_gfx.scale >= 1.0f) ? g_gfx.scale : 1.0f;
 
     g_gfx.circle_clock++;
     for (int i = 0; i < g_gfx.circle_count; i++) {
@@ -132,7 +156,12 @@ static const CircleTexEntry *get_circle_tex(SDL_Renderer *ren, int radius, int t
         g_gfx.circle_count++;
     }
 
-    int sz = radius * 2 + 2;
+    int rad_px = (int)roundf((float)radius * s);
+    if (rad_px < 1) rad_px = 1;
+    int pad_px = (int)roundf(s);
+    if (pad_px < 1) pad_px = 1;
+    float th_px = (float)thickness * s;
+    int sz = rad_px * 2 + pad_px * 2;
     float center = (float)sz * 0.5f;
     uint32_t *px = (uint32_t *)calloc((size_t)sz * (size_t)sz, sizeof(uint32_t));
     if (!px) return NULL;
@@ -144,11 +173,11 @@ static const CircleTexEntry *get_circle_tex(SDL_Renderer *ren, int radius, int t
             float dist = sqrtf(dx * dx + dy * dy);
             float cov;
             if (thickness == 0) {
-                float sd = dist - (float)radius;
+                float sd = dist - (float)rad_px;
                 cov = util_clampf01(0.5f - sd);
             } else {
-                float r_mid = (float)radius - (float)thickness * 0.5f;
-                float sd = fabsf(dist - r_mid) - (float)thickness * 0.5f;
+                float r_mid = (float)rad_px - th_px * 0.5f;
+                float sd = fabsf(dist - r_mid) - th_px * 0.5f;
                 cov = util_clampf01(0.5f - sd);
             }
             if (cov > 0.002f) {
@@ -174,7 +203,8 @@ static void draw_aa_circle_fill(SDL_Renderer *ren, int cx, int cy, int radius, S
     if (!e || !e->tex) return;
     SDL_SetTextureColorMod(e->tex, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(e->tex, col.a);
-    SDL_Rect dst = { cx - e->tex_size / 2, cy - e->tex_size / 2, e->tex_size, e->tex_size };
+    int lsz = radius * 2 + 2;
+    SDL_Rect dst = { cx - lsz / 2, cy - lsz / 2, lsz, lsz };
     SDL_RenderCopy(ren, e->tex, NULL, &dst);
 }
 
@@ -184,7 +214,8 @@ static void draw_aa_circle_stroke(SDL_Renderer *ren, int cx, int cy, int radius,
     if (!e || !e->tex) return;
     SDL_SetTextureColorMod(e->tex, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(e->tex, col.a);
-    SDL_Rect dst = { cx - e->tex_size / 2, cy - e->tex_size / 2, e->tex_size, e->tex_size };
+    int lsz = radius * 2 + 2;
+    SDL_Rect dst = { cx - lsz / 2, cy - lsz / 2, lsz, lsz };
     SDL_RenderCopy(ren, e->tex, NULL, &dst);
 }
 
@@ -204,14 +235,15 @@ void ui_fill_rounded_rect(SDL_Renderer *ren, SDL_Rect r, int rad, SDL_Color col)
     SDL_SetTextureColorMod(e->tex, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(e->tex, col.a);
 
-    int c = e->tex_size / 2;
+    int sc = e->tex_size / 2;
+    int dc = rad + 1;
     int inner_w = r.w - rad * 2;
     int inner_h = r.h - rad * 2;
 
-    SDL_Rect s_tl = { 0, 0, c, c }, d_tl = { r.x - 1, r.y - 1, c, c };
-    SDL_Rect s_tr = { c, 0, c, c }, d_tr = { r.x + r.w - rad, r.y - 1, c, c };
-    SDL_Rect s_bl = { 0, c, c, c }, d_bl = { r.x - 1, r.y + r.h - rad, c, c };
-    SDL_Rect s_br = { c, c, c, c }, d_br = { r.x + r.w - rad, r.y + r.h - rad, c, c };
+    SDL_Rect s_tl = { 0, 0, sc, sc }, d_tl = { r.x - 1, r.y - 1, dc, dc };
+    SDL_Rect s_tr = { sc, 0, sc, sc }, d_tr = { r.x + r.w - rad, r.y - 1, dc, dc };
+    SDL_Rect s_bl = { 0, sc, sc, sc }, d_bl = { r.x - 1, r.y + r.h - rad, dc, dc };
+    SDL_Rect s_br = { sc, sc, sc, sc }, d_br = { r.x + r.w - rad, r.y + r.h - rad, dc, dc };
     SDL_RenderCopy(ren, e->tex, &s_tl, &d_tl);
     SDL_RenderCopy(ren, e->tex, &s_tr, &d_tr);
     SDL_RenderCopy(ren, e->tex, &s_bl, &d_bl);
@@ -244,14 +276,15 @@ void ui_stroke_rounded_rect(SDL_Renderer *ren, SDL_Rect r, int rad, int thicknes
     SDL_SetTextureColorMod(e->tex, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(e->tex, col.a);
 
-    int c = e->tex_size / 2;
+    int sc = e->tex_size / 2;
+    int dc = rad + 1;
     int inner_w = r.w - rad * 2;
     int inner_h = r.h - rad * 2;
 
-    SDL_Rect s_tl = { 0, 0, c, c }, d_tl = { r.x - 1, r.y - 1, c, c };
-    SDL_Rect s_tr = { c, 0, c, c }, d_tr = { r.x + r.w - rad, r.y - 1, c, c };
-    SDL_Rect s_bl = { 0, c, c, c }, d_bl = { r.x - 1, r.y + r.h - rad, c, c };
-    SDL_Rect s_br = { c, c, c, c }, d_br = { r.x + r.w - rad, r.y + r.h - rad, c, c };
+    SDL_Rect s_tl = { 0, 0, sc, sc }, d_tl = { r.x - 1, r.y - 1, dc, dc };
+    SDL_Rect s_tr = { sc, 0, sc, sc }, d_tr = { r.x + r.w - rad, r.y - 1, dc, dc };
+    SDL_Rect s_bl = { 0, sc, sc, sc }, d_bl = { r.x - 1, r.y + r.h - rad, dc, dc };
+    SDL_Rect s_br = { sc, sc, sc, sc }, d_br = { r.x + r.w - rad, r.y + r.h - rad, dc, dc };
     SDL_RenderCopy(ren, e->tex, &s_tl, &d_tl);
     SDL_RenderCopy(ren, e->tex, &s_tr, &d_tr);
     SDL_RenderCopy(ren, e->tex, &s_bl, &d_bl);
@@ -473,13 +506,13 @@ static uint64_t compute_panel_sig(const PlayerUiModel *m) {
         (int32_t)m->popup,
         m->quality_count, m->cur_quality_idx,
         m->sub_enabled, m->sub_track_count, m->cur_sub_track_idx,
-        m->sub_size_level, (int32_t)llround(m->sub_offset_sec * 10.0),
+        m->sub_size_level, 0,
         m->drawer_season_num, m->drawer_season_idx, m->drawer_season_count,
         m->ep_count, m->cur_ep_idx,
         (int32_t)llround(m->play_rate * 100.0)
     };
     h = util_fnv1a_64_bytes(header, sizeof(header), h);
-    int32_t flags[4] = { m->seek_step_sec, m->auto_play_next_episode, m->video_scale_mode, m->show_dev_hud };
+    int32_t flags[3] = { m->seek_step_sec, m->auto_play_next_episode, m->video_scale_mode };
     h = util_fnv1a_64_bytes(flags, sizeof(flags), h);
 
     if (m->popup == PUI_POPUP_QUALITY) {
@@ -585,27 +618,6 @@ static int get_panel_entries_cached(const PlayerUiModel *m, int *out_total_h) {
             sr->checked = (m->sub_size_level == s);
             y += PANEL_ROW_H + PANEL_ROW_GAP;
         }
-
-        y += 12;
-        if (n < max_e) {
-            PanelEntry *h = &entries[n++];
-            memset(h, 0, sizeof(*h));
-            h->is_header = 1; h->item_idx = -1; h->y = y; h->h = PANEL_SEC_H;
-            snprintf(h->label, sizeof(h->label), "التزامن  (◀ / ▶)");
-            y += PANEL_SEC_H;
-        }
-        if (n < max_e) {
-            PanelEntry *sy = &entries[n++];
-            memset(sy, 0, sizeof(*sy));
-            sy->item_idx = sel_idx++; sy->y = y; sy->h = PANEL_ROW_H;
-            if (fabs(m->sub_offset_sec) < 0.05) {
-                snprintf(sy->label, sizeof(sy->label), "مزامنة الترجمة:  0.0 ث");
-            } else {
-                snprintf(sy->label, sizeof(sy->label), "مزامنة الترجمة:  %+.1f ث", m->sub_offset_sec);
-            }
-            sy->checked = (fabs(m->sub_offset_sec) >= 0.05);
-            y += PANEL_ROW_H + PANEL_ROW_GAP;
-        }
     } else if (m->popup == PUI_POPUP_EPISODES) {
         if (n < max_e) {
             PanelEntry *h = &entries[n++];
@@ -685,15 +697,6 @@ static int get_panel_entries_cached(const PlayerUiModel *m, int *out_total_h) {
             e->checked = (m->video_scale_mode == 1);
             y += PANEL_ROW_H + PANEL_ROW_GAP;
         }
-        if (n < max_e) {
-            PanelEntry *e = &entries[n++];
-            memset(e, 0, sizeof(*e));
-            e->item_idx = 4; e->y = y; e->h = PANEL_ROW_H;
-            snprintf(e->label, sizeof(e->label), "معلومات المطور:  %s",
-                     m->show_dev_hud ? "مفعّل" : "مخفي");
-            e->checked = m->show_dev_hud ? 1 : 0;
-            y += PANEL_ROW_H + PANEL_ROW_GAP;
-        }
     }
 
     g_panel_entry_count = n;
@@ -710,14 +713,14 @@ int pui_popup_item_count(const PlayerUiModel *m) {
     if (m->popup == PUI_POPUP_SUBTITLES) {
         int tc = m->sub_track_count;
         if (tc > PUI_MAX_SUB_TRACKS) tc = PUI_MAX_SUB_TRACKS;
-        return 5 + tc;
+        return 4 + tc;
     }
     if (m->popup == PUI_POPUP_EPISODES) {
         int ec = m->ep_count;
         if (ec > PUI_MAX_DRAWER_EPISODES) ec = PUI_MAX_DRAWER_EPISODES;
         return ec > 0 ? ec : 0;
     }
-    if (m->popup == PUI_POPUP_SETTINGS) return 5;
+    if (m->popup == PUI_POPUP_SETTINGS) return 4;
     return 0;
 }
 
@@ -837,21 +840,6 @@ int pui_hit_test_popup(const PlayerUiModel *m, int mx, int my) {
 void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
     if (!ren || !te || !m) return;
     SDL_Color accent = pui_accent_color(m);
-
-    /* Optional Developer HUD */
-    if (m->show_dev_hud) {
-        SDL_Rect hbox = { 210, SAFE_Y + 6, 1280, 56 };
-        ui_fx_draw_glass_pill(ren, hbox, 20, 0.85f, accent, 0.0f);
-        char hud[256];
-        double pr = (m->play_rate > 0.05) ? m->play_rate : 1.0;
-        snprintf(hud, sizeof(hud),
-                 "DEV | %s | %.2fx | %dx%d->%dx%d | TTFF:%ldms | RAM:%.1fMB | %.0f FPS",
-                 video_state_name(m->vst.state), pr,
-                 m->win_w, m->win_h, m->out_w, m->out_h,
-                 m->total_ttff_ms, m->rss_mb, m->fps);
-        text_draw_mid_w(te, hud, hbox.x + 20, hbox.y + hbox.h / 2, 26, TEXT_WEIGHT_REGULAR,
-                        (SDL_Color){ 145, 225, 250, 240 }, TEXT_ALIGN_LEFT, hbox.w - 40, 0);
-    }
 
     /* Toast feedback pill (r = 36) */
     if (m->show_toast && m->toast_msg && m->toast_msg[0]) {

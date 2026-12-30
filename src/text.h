@@ -24,6 +24,7 @@ TextEngine *text_engine_create_multi(SDL_Renderer *renderer,
                                      const char *bold_path);
 void text_engine_destroy(TextEngine *te);
 void text_engine_clear_cache(TextEngine *te);
+void text_engine_set_scale(TextEngine *te, float scale);
 
 /* Free persistent rasterization scratch buffers (called on background/memory pressure). */
 void text_engine_release_scratch(TextEngine *te);
