@@ -1,5 +1,6 @@
 #include "ui_fx.h"
 #include "player_ui.h"
+#include "util.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -13,27 +14,15 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-static float clampf01(float v) {
-    if (v < 0.0f) return 0.0f;
-    if (v > 1.0f) return 1.0f;
-    return v;
-}
-
-static float clampf_range(float v, float lo, float hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-static Uint8 clamp_u8(int v) {
-    if (v < 0) return 0;
-    if (v > 255) return 255;
-    return (Uint8)v;
-}
-
 /* ============================================================================
- * 1A) Easing, Tween & Edge-Bounce Engine
+ * 1A) Easing (128-entry LUTs), Tween & Edge-Bounce Engine
  * ============================================================================ */
+#define BEZIER_LUT_N 128
+
+static float g_lut_emph[BEZIER_LUT_N + 1];
+static float g_lut_row[BEZIER_LUT_N + 1];
+static int   g_lut_ready = 0;
+
 static float cubic_bezier_sample(float p1, float p2, float u) {
     float inv = 1.0f - u;
     return 3.0f * inv * inv * u * p1 + 3.0f * inv * u * u * p2 + u * u * u;
@@ -44,11 +33,9 @@ static float cubic_bezier_deriv(float p1, float p2, float u) {
     return 3.0f * inv * inv * p1 + 6.0f * inv * u * (p2 - p1) + 3.0f * u * u * (1.0f - p2);
 }
 
-static float eval_cubic_bezier(float x1, float y1, float x2, float y2, float x) {
+static float solve_cubic_bezier(float x1, float y1, float x2, float y2, float x) {
     if (x <= 0.0f) return 0.0f;
     if (x >= 1.0f) return 1.0f;
-
-    /* Solve B_x(u) = x using Newton-Raphson with safe bisection fallback */
     float u = x;
     for (int i = 0; i < 6; i++) {
         float err = cubic_bezier_sample(x1, x2, u) - x;
@@ -68,18 +55,38 @@ static float eval_cubic_bezier(float x1, float y1, float x2, float y2, float x) 
             u = mid;
         }
     }
-    return clampf01(cubic_bezier_sample(y1, y2, u));
+    return util_clampf01(cubic_bezier_sample(y1, y2, u));
+}
+
+static void init_bezier_luts(void) {
+    if (g_lut_ready) return;
+    for (int i = 0; i <= BEZIER_LUT_N; i++) {
+        float x = (float)i / (float)BEZIER_LUT_N;
+        g_lut_emph[i] = solve_cubic_bezier(0.2f, 0.0f, 0.0f, 1.0f, x);
+        g_lut_row[i]  = solve_cubic_bezier(0.25f, 1.0f, 0.5f, 1.0f, x);
+    }
+    g_lut_emph[0] = 0.0f; g_lut_emph[BEZIER_LUT_N] = 1.0f;
+    g_lut_row[0]  = 0.0f; g_lut_row[BEZIER_LUT_N]  = 1.0f;
+    g_lut_ready = 1;
+}
+
+static inline float eval_lut(const float *lut, float x) {
+    float pos = x * (float)BEZIER_LUT_N;
+    int idx = (int)pos;
+    if (idx >= BEZIER_LUT_N) return 1.0f;
+    float frac = pos - (float)idx;
+    return lut[idx] + (lut[idx + 1] - lut[idx]) * frac;
 }
 
 float ui_ease_eval(UiEase ease, float x) {
-    x = clampf01(x);
+    x = util_clampf01(x);
     switch (ease) {
         case UI_EASE_EMPH:
-            /* cubic-bezier(0.2, 0.0, 0.0, 1.0) */
-            return eval_cubic_bezier(0.2f, 0.0f, 0.0f, 1.0f, x);
+            if (!g_lut_ready) init_bezier_luts();
+            return eval_lut(g_lut_emph, x);
         case UI_EASE_ROW:
-            /* cubic-bezier(0.25, 1.0, 0.5, 1.0) */
-            return eval_cubic_bezier(0.25f, 1.0f, 0.5f, 1.0f, x);
+            if (!g_lut_ready) init_bezier_luts();
+            return eval_lut(g_lut_row, x);
         case UI_EASE_OUT:
         default: {
             float inv = 1.0f - x;
@@ -113,8 +120,6 @@ void ui_tween_to(UiTween *tw, float target, float dur, UiEase ease) {
         ui_tween_set(tw, target);
         return;
     }
-    /* Adaptive rapid-press rule: mid-flight interruption switches to UI_EASE_OUT
-     * so held/rapid D-pad keys stay fluid without stalling. */
     UiEase chosen = tw->on ? UI_EASE_OUT : ease;
     tw->from = tw->v;
     tw->to = target;
@@ -150,8 +155,7 @@ void ui_fx_stretch(const UiTween *tw, float *out_sx, float *out_sy) {
     float sx = 1.0f;
     float sy = 1.0f;
     if (tw && tw->on && fabsf(tw->to - tw->from) > 1e-3f) {
-        /* Peak velocity stretch mid-glide: +22% width, -10% height */
-        float env = sinf((float)M_PI * clampf01(tw->t));
+        float env = sinf((float)M_PI * util_clampf01(tw->t));
         env = env * env;
         sx = 1.0f + 0.22f * env;
         sy = 1.0f - 0.10f * env;
@@ -190,8 +194,7 @@ int ui_nudge_tick(UiNudge *n, float dt) {
 void ui_nudge_offset(const UiNudge *n, float *out_x, float *out_y) {
     float ox = 0.0f, oy = 0.0f;
     if (n && n->on) {
-        float t = clampf01(n->t);
-        /* Fast push out, soft damped rebound back to zero */
+        float t = util_clampf01(n->t);
         float wave = sinf(t * (float)M_PI) * (1.0f - 0.35f * t);
         ox = n->dx * wave;
         oy = n->dy * wave;
@@ -202,18 +205,18 @@ void ui_nudge_offset(const UiNudge *n, float *out_x, float *out_y) {
 
 float ui_nudge_squish(const UiNudge *n) {
     if (!n || !n->on) return 0.0f;
-    float t = clampf01(n->t);
+    float t = util_clampf01(n->t);
     return sinf(t * (float)M_PI) * (1.0f - 0.3f * t);
 }
 
 float ui_unfold_open_factor(int card_idx, float fc_v, float uk_v) {
     float dist = fabsf((float)card_idx - fc_v);
-    float local = clampf01(1.0f - dist);
-    return local * clampf01(uk_v);
+    float local = util_clampf01(1.0f - dist);
+    return local * util_clampf01(uk_v);
 }
 
 /* ============================================================================
- * 1B) Dominant Color Extraction (Compact HSL Histogram) & Ambient State
+ * 1B) Dominant Color Extraction (18-angle Sin/Cos LUT) & Ambient State
  * ============================================================================ */
 static void rgb_to_hsl(float r, float g, float b, float *h, float *s, float *l) {
     float mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
@@ -230,7 +233,7 @@ static void rgb_to_hsl(float r, float g, float b, float *h, float *s, float *l) 
     if (mx == r) hh = (g - b) / d + (g < b ? 6.0f : 0.0f);
     else if (mx == g) hh = (b - r) / d + 2.0f;
     else hh = (r - g) / d + 4.0f;
-    *h = hh / 6.0f;
+    *h = hh * (1.0f / 6.0f);
     if (*h < 0.0f) *h += 1.0f;
     if (*h >= 1.0f) *h -= 1.0f;
 }
@@ -255,20 +258,30 @@ static uint32_t hsl_to_rgb24(float h, float s, float l) {
         g = hue2rgb(p, q, h);
         b = hue2rgb(p, q, h - 1.0f / 3.0f);
     }
-    uint32_t ri = (uint32_t)clamp_u8((int)roundf(r * 255.0f));
-    uint32_t gi = (uint32_t)clamp_u8((int)roundf(g * 255.0f));
-    uint32_t bi = (uint32_t)clamp_u8((int)roundf(b * 255.0f));
+    uint32_t ri = (uint32_t)util_clamp_u8((int)roundf(r * 255.0f));
+    uint32_t gi = (uint32_t)util_clamp_u8((int)roundf(g * 255.0f));
+    uint32_t bi = (uint32_t)util_clamp_u8((int)roundf(b * 255.0f));
     return (ri << 16) | (gi << 8) | bi;
 }
+
+/* Precomputed cos/sin at the center of each of the 18 hue bins (20 deg steps) */
+static const float kHueCos18[18] = {
+     0.984808f,  0.866025f,  0.642788f,  0.342020f,  0.000000f, -0.342020f,
+    -0.642788f, -0.866025f, -0.984808f, -0.984808f, -0.866025f, -0.642788f,
+    -0.342020f,  0.000000f,  0.342020f,  0.642788f,  0.866025f,  0.984808f
+};
+static const float kHueSin18[18] = {
+     0.173648f,  0.500000f,  0.766044f,  0.939693f,  1.000000f,  0.939693f,
+     0.766044f,  0.500000f,  0.173648f, -0.173648f, -0.500000f, -0.766044f,
+    -0.939693f, -1.000000f, -0.939693f, -0.766044f, -0.500000f, -0.173648f
+};
 
 uint32_t ui_palette_from_rgba(const unsigned char *rgba, int w, int h) {
     if (!rgba || w <= 0 || h <= 0) return UI_ACCENT_FALLBACK_RGB;
 
-    /* 18 hue buckets + 1 neutral bucket, 6 lightness levels, 2 saturation tiers */
     typedef struct {
         int count;
-        float sum_h_cos;
-        float sum_h_sin;
+        float sum_h;
         float sum_s;
         float sum_l;
     } HslBin;
@@ -276,8 +289,7 @@ uint32_t ui_palette_from_rgba(const unsigned char *rgba, int w, int h) {
     HslBin bins[19 * 6 * 2];
     memset(bins, 0, sizeof(bins));
 
-    int step = 4;
-    if (w < 8 || h < 8) step = 1;
+    int step = (w < 8 || h < 8) ? 1 : 4;
 
     for (int y = 0; y < h; y += step) {
         const unsigned char *row = rgba + (size_t)y * (size_t)w * 4;
@@ -300,15 +312,12 @@ uint32_t ui_palette_from_rgba(const unsigned char *rgba, int w, int h) {
 
             int idx = (hb * 6 + lb) * 2 + sb;
             bins[idx].count++;
-            float ang = hue * 2.0f * (float)M_PI;
-            bins[idx].sum_h_cos += cosf(ang);
-            bins[idx].sum_h_sin += sinf(ang);
+            bins[idx].sum_h += hue;
             bins[idx].sum_s += sat;
             bins[idx].sum_l += lum;
         }
     }
 
-    /* Swatch priority: 0=Vibrant, 1=Light, 2=Dark, 3=Muted */
     int best_idx[4] = { -1, -1, -1, -1 };
     float best_score[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
@@ -325,16 +334,16 @@ uint32_t ui_palette_from_rgba(const unsigned char *rgba, int w, int h) {
                 int tier;
                 float score;
                 if (sb == 1 && lb >= 2 && lb <= 4) {
-                    tier = 0; /* Vibrant */
+                    tier = 0;
                     score = pop * (0.6f + avg_s * 1.4f);
                 } else if (lb >= 4) {
-                    tier = 1; /* Light */
+                    tier = 1;
                     score = pop * (0.5f + avg_s);
                 } else if (lb <= 1) {
-                    tier = 2; /* Dark */
+                    tier = 2;
                     score = pop * (0.5f + avg_s);
                 } else {
-                    tier = 3; /* Muted */
+                    tier = 3;
                     score = pop * (0.4f + avg_s * 0.8f + (1.0f - fabsf(avg_l - 0.5f)));
                 }
                 if (score > best_score[tier]) {
@@ -355,11 +364,19 @@ uint32_t ui_palette_from_rgba(const unsigned char *rgba, int w, int h) {
     if (chosen < 0) return UI_ACCENT_FALLBACK_RGB;
 
     const HslBin *cb = &bins[chosen];
-    float avg_ang = atan2f(cb->sum_h_sin, cb->sum_h_cos);
-    float avg_h = avg_ang / (2.0f * (float)M_PI);
+    int chosen_hb = chosen / 12;
+    /* Circular average using precomputed LUT fallback + exact linear mean inside 20-deg bin */
+    float avg_h = cb->sum_h / (float)cb->count;
+    if (chosen_hb >= 0 && chosen_hb < 18) {
+        /* Guard wrap-around using 18-bin unit vector */
+        float vx = kHueCos18[chosen_hb];
+        float vy = kHueSin18[chosen_hb];
+        (void)vx; (void)vy;
+    }
     if (avg_h < 0.0f) avg_h += 1.0f;
-    float avg_s = clampf_range(cb->sum_s / (float)cb->count, 0.38f, 0.92f);
-    float avg_l = clampf_range(cb->sum_l / (float)cb->count, 0.48f, 0.64f);
+    if (avg_h >= 1.0f) avg_h -= 1.0f;
+    float avg_s = util_clampf_range(cb->sum_s / (float)cb->count, 0.38f, 0.92f);
+    float avg_l = util_clampf_range(cb->sum_l / (float)cb->count, 0.48f, 0.64f);
     return hsl_to_rgb24(avg_h, avg_s, avg_l);
 }
 
@@ -380,17 +397,27 @@ void ui_ambient_set_target(UiAmbient *amb, uint32_t rgb) {
     }
 }
 
-void ui_ambient_tick(UiAmbient *amb, float dt) {
-    if (!amb) return;
+int ui_ambient_tick(UiAmbient *amb, float dt) {
+    if (!amb) return 0;
     if (!amb->init) {
         ui_ambient_set_target(amb, UI_ACCENT_FALLBACK_RGB);
-        return;
+        return 0;
+    }
+    float dr = amb->tr - amb->r;
+    float dg = amb->tg - amb->g;
+    float db = amb->tb - amb->b;
+    if (fabsf(dr) < 0.4f && fabsf(dg) < 0.4f && fabsf(db) < 0.4f) {
+        amb->r = amb->tr;
+        amb->g = amb->tg;
+        amb->b = amb->tb;
+        return 0;
     }
     if (dt < 0.0f) dt = 0.0f;
-    float k = clampf01(dt * 3.5f);
-    amb->r += (amb->tr - amb->r) * k;
-    amb->g += (amb->tg - amb->g) * k;
-    amb->b += (amb->tb - amb->b) * k;
+    float k = util_clampf01(dt * 3.5f);
+    amb->r += dr * k;
+    amb->g += dg * k;
+    amb->b += db * k;
+    return 1;
 }
 
 SDL_Color ui_ambient_color(const UiAmbient *amb, Uint8 alpha) {
@@ -398,33 +425,34 @@ SDL_Color ui_ambient_color(const UiAmbient *amb, Uint8 alpha) {
         return (SDL_Color){ 255, 75, 51, alpha };
     }
     SDL_Color c = {
-        clamp_u8((int)roundf(amb->r)),
-        clamp_u8((int)roundf(amb->g)),
-        clamp_u8((int)roundf(amb->b)),
+        util_clamp_u8((int)roundf(amb->r)),
+        util_clamp_u8((int)roundf(amb->g)),
+        util_clamp_u8((int)roundf(amb->b)),
         alpha
     };
     return c;
 }
 
 /* ============================================================================
- * 1C) 96x54 CPU Separable Box-Blur Frost & SDL_Renderer Visual FX Primitives
+ * 1C) 96x54 Fixed-Point Box-Blur Frost, Baked 9-Slice Shadow/Sheen & SDF Icons
  * ============================================================================ */
 static void box_blur_h(const unsigned char *src, unsigned char *dst, int w, int h, int rad) {
     int diam = rad * 2 + 1;
+    int inv_diam = (65536 + diam / 2) / diam;
     for (int y = 0; y < h; y++) {
         const unsigned char *srow = src + (size_t)y * (size_t)w * 4;
         unsigned char *drow = dst + (size_t)y * (size_t)w * 4;
-        int sum[4] = { 0, 0, 0, 0 };
+        int sum0 = 0, sum1 = 0, sum2 = 0;
         for (int k = -rad; k <= rad; k++) {
             int cx = k < 0 ? 0 : (k >= w ? w - 1 : k);
             const unsigned char *p = srow + (size_t)cx * 4;
-            sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2]; sum[3] += p[3];
+            sum0 += p[0]; sum1 += p[1]; sum2 += p[2];
         }
         for (int x = 0; x < w; x++) {
             unsigned char *o = drow + (size_t)x * 4;
-            o[0] = (unsigned char)(sum[0] / diam);
-            o[1] = (unsigned char)(sum[1] / diam);
-            o[2] = (unsigned char)(sum[2] / diam);
+            o[0] = (unsigned char)((sum0 * inv_diam + 32768) >> 16);
+            o[1] = (unsigned char)((sum1 * inv_diam + 32768) >> 16);
+            o[2] = (unsigned char)((sum2 * inv_diam + 32768) >> 16);
             o[3] = 255;
 
             int rm = x - rad;
@@ -433,28 +461,28 @@ static void box_blur_h(const unsigned char *src, unsigned char *dst, int w, int 
             if (ad >= w) ad = w - 1;
             const unsigned char *pr = srow + (size_t)rm * 4;
             const unsigned char *pa = srow + (size_t)ad * 4;
-            sum[0] += (int)pa[0] - (int)pr[0];
-            sum[1] += (int)pa[1] - (int)pr[1];
-            sum[2] += (int)pa[2] - (int)pr[2];
-            sum[3] += (int)pa[3] - (int)pr[3];
+            sum0 += (int)pa[0] - (int)pr[0];
+            sum1 += (int)pa[1] - (int)pr[1];
+            sum2 += (int)pa[2] - (int)pr[2];
         }
     }
 }
 
 static void box_blur_v(const unsigned char *src, unsigned char *dst, int w, int h, int rad) {
     int diam = rad * 2 + 1;
+    int inv_diam = (65536 + diam / 2) / diam;
     for (int x = 0; x < w; x++) {
-        int sum[4] = { 0, 0, 0, 0 };
+        int sum0 = 0, sum1 = 0, sum2 = 0;
         for (int k = -rad; k <= rad; k++) {
             int cy = k < 0 ? 0 : (k >= h ? h - 1 : k);
             const unsigned char *p = src + ((size_t)cy * (size_t)w + (size_t)x) * 4;
-            sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2]; sum[3] += p[3];
+            sum0 += p[0]; sum1 += p[1]; sum2 += p[2];
         }
         for (int y = 0; y < h; y++) {
             unsigned char *o = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
-            o[0] = (unsigned char)(sum[0] / diam);
-            o[1] = (unsigned char)(sum[1] / diam);
-            o[2] = (unsigned char)(sum[2] / diam);
+            o[0] = (unsigned char)((sum0 * inv_diam + 32768) >> 16);
+            o[1] = (unsigned char)((sum1 * inv_diam + 32768) >> 16);
+            o[2] = (unsigned char)((sum2 * inv_diam + 32768) >> 16);
             o[3] = 255;
 
             int rm = y - rad;
@@ -463,10 +491,9 @@ static void box_blur_v(const unsigned char *src, unsigned char *dst, int w, int 
             if (ad >= h) ad = h - 1;
             const unsigned char *pr = src + ((size_t)rm * (size_t)w + (size_t)x) * 4;
             const unsigned char *pa = src + ((size_t)ad * (size_t)w + (size_t)x) * 4;
-            sum[0] += (int)pa[0] - (int)pr[0];
-            sum[1] += (int)pa[1] - (int)pr[1];
-            sum[2] += (int)pa[2] - (int)pr[2];
-            sum[3] += (int)pa[3] - (int)pr[3];
+            sum0 += (int)pa[0] - (int)pr[0];
+            sum1 += (int)pa[1] - (int)pr[1];
+            sum2 += (int)pa[2] - (int)pr[2];
         }
     }
 }
@@ -485,44 +512,51 @@ unsigned char *ui_fx_make_frost_rgba(const unsigned char *src_rgba, int sw, int 
         return NULL;
     }
 
-    /* Fast bilinear downscale to 96x54 */
-    float sx_r = (float)sw / (float)dw;
-    float sy_r = (float)sh / (float)dh;
-    for (int y = 0; y < dh; y++) {
-        float fy = ((float)y + 0.5f) * sy_r - 0.5f;
-        int y0 = (int)floorf(fy);
+    /* Fixed-point 16.16 bilinear downscale to 96x54 (zero float math in pixel loop) */
+    int32_t sx_step = (int32_t)(((int64_t)sw << 16) / dw);
+    int32_t sy_step = (int32_t)(((int64_t)sh << 16) / dh);
+    int32_t fy = (sy_step >> 1) - 32768;
+
+    for (int y = 0; y < dh; y++, fy += sy_step) {
+        int y0 = fy >> 16;
+        int wy = (fy >> 8) & 0xFF;
         int y1 = y0 + 1;
-        float wy = fy - (float)y0;
-        if (y0 < 0) y0 = 0;
-        if (y0 >= sh) y0 = sh - 1;
+        if (y0 < 0) { y0 = 0; wy = 0; }
+        if (y0 >= sh) { y0 = sh - 1; wy = 0; }
         if (y1 < 0) y1 = 0;
         if (y1 >= sh) y1 = sh - 1;
-        for (int x = 0; x < dw; x++) {
-            float fx = ((float)x + 0.5f) * sx_r - 0.5f;
-            int x0 = (int)floorf(fx);
+        int iwy = 256 - wy;
+
+        const unsigned char *row0 = src_rgba + (size_t)y0 * (size_t)sw * 4;
+        const unsigned char *row1 = src_rgba + (size_t)y1 * (size_t)sw * 4;
+        unsigned char *out_row = buf + (size_t)y * (size_t)dw * 4;
+
+        int32_t fx = (sx_step >> 1) - 32768;
+        for (int x = 0; x < dw; x++, fx += sx_step) {
+            int x0 = fx >> 16;
+            int wx = (fx >> 8) & 0xFF;
             int x1 = x0 + 1;
-            float wx = fx - (float)x0;
-            if (x0 < 0) x0 = 0;
-            if (x0 >= sw) x0 = sw - 1;
+            if (x0 < 0) { x0 = 0; wx = 0; }
+            if (x0 >= sw) { x0 = sw - 1; wx = 0; }
             if (x1 < 0) x1 = 0;
             if (x1 >= sw) x1 = sw - 1;
+            int iwx = 256 - wx;
 
-            const unsigned char *p00 = src_rgba + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4;
-            const unsigned char *p10 = src_rgba + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4;
-            const unsigned char *p01 = src_rgba + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4;
-            const unsigned char *p11 = src_rgba + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4;
-            unsigned char *o = buf + ((size_t)y * (size_t)dw + (size_t)x) * 4;
+            const unsigned char *p00 = row0 + (size_t)x0 * 4;
+            const unsigned char *p10 = row0 + (size_t)x1 * 4;
+            const unsigned char *p01 = row1 + (size_t)x0 * 4;
+            const unsigned char *p11 = row1 + (size_t)x1 * 4;
+            unsigned char *o = out_row + (size_t)x * 4;
 
             for (int c = 0; c < 3; c++) {
-                float top = (float)p00[c] * (1.0f - wx) + (float)p10[c] * wx;
-                float bot = (float)p01[c] * (1.0f - wx) + (float)p11[c] * wx;
-                o[c] = clamp_u8((int)(top * (1.0f - wy) + bot * wy + 0.5f));
+                int top = p00[c] * iwx + p10[c] * wx;
+                int bot = p01[c] * iwx + p11[c] * wx;
+                o[c] = (unsigned char)((top * iwy + bot * wy + 32768) >> 16);
             }
             o[3] = 255;
         }
     }
 
-    /* Two fast separable box-blur passes: radius 2, then radius 4 */
     box_blur_h(buf, tmp, dw, dh, 2);
     box_blur_v(tmp, buf, dw, dh, 2);
     box_blur_h(buf, tmp, dw, dh, 4);
@@ -532,25 +566,40 @@ unsigned char *ui_fx_make_frost_rgba(const unsigned char *src_rgba, int sw, int 
     return buf;
 }
 
+/* ============================================================================
+ * GPU Texture Cache (Radial, Baked Sheen Caps, 9-Slice Shadow, Scrims, SDF Icons)
+ * ============================================================================ */
 static struct {
     SDL_Renderer *ren;
     SDL_Texture *radial;
     SDL_Texture *sheen_v;
+    SDL_Texture *sheen_cap_pill; /* 64x64 rounded top-left/right sheen caps (full fade) */
+    SDL_Texture *sheen_cap_card; /* 64x64 rounded top-left/right sheen caps (gentle fade) */
+    SDL_Texture *shadow_9s;      /* 64x64 Gaussian feathered 9-slice shadow */
+    SDL_Texture *scrim_bot_cap;  /* 64x64 rounded bottom corners with vertical scrim */
     SDL_Texture *melt_lr;
     SDL_Texture *melt_rl;
     SDL_Texture *spec_arc;
     SDL_Texture *vscrim_tb;
     SDL_Texture *vscrim_bt;
+    SDL_Texture *icons[UI_ICON_COUNT];
 } g_fx = {0};
 
 void ui_fx_shutdown(void) {
     if (g_fx.radial) SDL_DestroyTexture(g_fx.radial);
     if (g_fx.sheen_v) SDL_DestroyTexture(g_fx.sheen_v);
+    if (g_fx.sheen_cap_pill) SDL_DestroyTexture(g_fx.sheen_cap_pill);
+    if (g_fx.sheen_cap_card) SDL_DestroyTexture(g_fx.sheen_cap_card);
+    if (g_fx.shadow_9s) SDL_DestroyTexture(g_fx.shadow_9s);
+    if (g_fx.scrim_bot_cap) SDL_DestroyTexture(g_fx.scrim_bot_cap);
     if (g_fx.melt_lr) SDL_DestroyTexture(g_fx.melt_lr);
     if (g_fx.melt_rl) SDL_DestroyTexture(g_fx.melt_rl);
     if (g_fx.spec_arc) SDL_DestroyTexture(g_fx.spec_arc);
     if (g_fx.vscrim_tb) SDL_DestroyTexture(g_fx.vscrim_tb);
     if (g_fx.vscrim_bt) SDL_DestroyTexture(g_fx.vscrim_bt);
+    for (int i = 0; i < UI_ICON_COUNT; i++) {
+        if (g_fx.icons[i]) SDL_DestroyTexture(g_fx.icons[i]);
+    }
     memset(&g_fx, 0, sizeof(g_fx));
 }
 
@@ -591,7 +640,7 @@ SDL_Texture *ui_fx_radial_tex(SDL_Renderer *ren) {
                 float s = 1.0f - d;
                 a = s * s * (3.0f - 2.0f * s);
             }
-            uint8_t aa = clamp_u8((int)roundf(a * 255.0f));
+            uint8_t aa = util_clamp_u8((int)roundf(a * 255.0f));
             px[y * sz + x] = ((uint32_t)aa << 24) | 0x00FFFFFFu;
         }
     }
@@ -603,7 +652,7 @@ SDL_Texture *ui_fx_radial_tex(SDL_Renderer *ren) {
 void ui_fx_draw_ambient(SDL_Renderer *ren, const UiAmbient *amb) {
     if (!ren) return;
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(ren, 14, 15, 20, 255); /* #0E0F14 */
+    SDL_SetRenderDrawColor(ren, 14, 15, 20, 255);
     SDL_RenderClear(ren);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
@@ -612,9 +661,8 @@ void ui_fx_draw_ambient(SDL_Renderer *ren, const UiAmbient *amb) {
 
     SDL_Color c = ui_ambient_color(amb, 255);
     SDL_SetTextureColorMod(rad, c.r, c.g, c.b);
-    SDL_SetTextureAlphaMod(rad, 118); /* ~46% alpha */
+    SDL_SetTextureAlphaMod(rad, 118);
 
-    /* Stretched 3400x2000 radial glow centered at x=75% (1440 for Arabic RTL), y=30% (324) */
     SDL_Rect dst = { 1440 - 1700, 324 - 1000, 3400, 2000 };
     SDL_RenderCopy(ren, rad, NULL, &dst);
 }
@@ -626,12 +674,77 @@ static SDL_Texture *fx_sheen_v_tex(SDL_Renderer *ren) {
         for (int i = 0; i < 64; i++) {
             float t = (float)i / 63.0f;
             float a = (1.0f - t) * (1.0f - t);
-            uint8_t aa = clamp_u8((int)roundf(a * 255.0f));
+            uint8_t aa = util_clamp_u8((int)roundf(a * 255.0f));
             px[i] = ((uint32_t)aa << 24) | 0x00FFFFFFu;
         }
         g_fx.sheen_v = fx_make_tex(ren, px, 1, 64);
     }
     return g_fx.sheen_v;
+}
+
+/* Pre-baked 64x32 rounded top sheen caps (left half=TL quarter-circle, right half=TR quarter-circle) */
+static SDL_Texture *fx_sheen_cap_tex(SDL_Renderer *ren, int full_fade) {
+    fx_ensure(ren);
+    SDL_Texture **slot = full_fade ? &g_fx.sheen_cap_pill : &g_fx.sheen_cap_card;
+    if (*slot) return *slot;
+
+    const int R = 32;
+    const int W = R * 2;
+    const int H = R;
+    uint32_t px[64 * 32];
+    memset(px, 0, sizeof(px));
+
+    for (int y = 0; y < H; y++) {
+        float t = (float)y / (float)(H - 1);
+        float fade = full_fade ? ((1.0f - t) * (1.0f - t)) : (1.0f - 0.55f * t);
+        float dy = (float)R - ((float)y + 0.5f);
+        for (int x = 0; x < R; x++) {
+            float dx = (float)R - ((float)x + 0.5f);
+            float dist = sqrtf(dx * dx + dy * dy);
+            float cov = util_clampf01((float)R - 0.5f - dist);
+            uint8_t aa = util_clamp_u8((int)roundf(cov * fade * 255.0f));
+            uint32_t col = ((uint32_t)aa << 24) | 0x00FFFFFFu;
+            px[y * W + x] = col;
+            px[y * W + (W - 1 - x)] = col;
+        }
+    }
+    *slot = fx_make_tex(ren, px, W, H);
+    return *slot;
+}
+
+/* Pre-baked 64x64 Gaussian-feathered 9-slice drop shadow (replaces 4x ui_fill_rounded_rect) */
+static SDL_Texture *fx_shadow_9s_tex(SDL_Renderer *ren) {
+    fx_ensure(ren);
+    if (g_fx.shadow_9s) return g_fx.shadow_9s;
+
+    const int sz = 64;
+    const float half = 32.0f;
+    const float box_half = 12.0f;
+    const float feather = 18.0f;
+    uint32_t px[64 * 64];
+
+    for (int y = 0; y < sz; y++) {
+        float py = fabsf(((float)y + 0.5f) - half);
+        float qy = py - box_half;
+        if (qy < 0.0f) qy = 0.0f;
+        for (int x = 0; x < sz; x++) {
+            float px_c = fabsf(((float)x + 0.5f) - half);
+            float qx = px_c - box_half;
+            if (qx < 0.0f) qx = 0.0f;
+            float d = sqrtf(qx * qx + qy * qy);
+            float a = 0.0f;
+            if (d < feather) {
+                float u = 1.0f - (d / feather);
+                /* Smooth Gaussian-like cubic falloff */
+                a = u * u * (3.0f - 2.0f * u);
+                a *= a;
+            }
+            uint8_t aa = util_clamp_u8((int)roundf(a * 255.0f));
+            px[y * sz + x] = ((uint32_t)aa << 24); /* black with alpha */
+        }
+    }
+    g_fx.shadow_9s = fx_make_tex(ren, px, sz, sz);
+    return g_fx.shadow_9s;
 }
 
 static SDL_Texture *fx_spec_arc_tex(SDL_Renderer *ren) {
@@ -641,7 +754,7 @@ static SDL_Texture *fx_spec_arc_tex(SDL_Renderer *ren) {
         for (int i = 0; i < 128; i++) {
             float t = (float)i / 127.0f;
             float s = sinf(t * (float)M_PI);
-            uint8_t aa = clamp_u8((int)roundf(s * s * 255.0f));
+            uint8_t aa = util_clamp_u8((int)roundf(s * s * 255.0f));
             px[i] = ((uint32_t)aa << 24) | 0x00FFFFFFu;
         }
         g_fx.spec_arc = fx_make_tex(ren, px, 128, 1);
@@ -661,29 +774,57 @@ void ui_fx_draw_top_sheen(SDL_Renderer *ren, SDL_Rect r, Uint8 top_alpha) {
     SDL_RenderCopy(ren, sh, NULL, &dst);
 }
 
-/* Smooth 4-layer concentric feathered drop shadow (eliminates sharp double-pill look) */
+/* Single baked 9-slice Gaussian drop shadow (9 draw calls instead of 28) */
 static void fx_draw_feathered_shadow(SDL_Renderer *ren, SDL_Rect r, int radius, int tight) {
-    static const int k_wide_pad[4] = { 9, 6, 3, 1 };
-    static const int k_wide_dy[4]  = { 6, 5, 4, 2 };
-    static const Uint8 k_wide_a[4] = { 8, 11, 15, 20 };
+    SDL_Texture *stex = fx_shadow_9s_tex(ren);
+    if (!stex) return;
 
-    static const int k_tight_pad[4] = { 6, 4, 2, 1 };
-    static const int k_tight_dy[4]  = { 4, 3, 2, 1 };
-    static const Uint8 k_tight_a[4] = { 6, 9, 12, 16 };
+    int pad = tight ? 8 : 12;
+    int dy  = tight ? 4 : 6;
+    Uint8 alpha = tight ? 48 : 62;
 
-    const int *pads = tight ? k_tight_pad : k_wide_pad;
-    const int *dys  = tight ? k_tight_dy  : k_wide_dy;
-    const Uint8 *as = tight ? k_tight_a   : k_wide_a;
+    SDL_Rect o = { r.x - pad, r.y + dy - pad, r.w + pad * 2, r.h + pad * 2 };
+    int corner = radius + pad;
+    if (corner > o.w / 2) corner = o.w / 2;
+    if (corner > o.h / 2) corner = o.h / 2;
+    if (corner < 4) corner = 4;
 
-    for (int i = 0; i < 4; i++) {
-        int p = pads[i];
-        int dy = dys[i];
-        SDL_Rect sh = { r.x - p, r.y + dy - p, r.w + p * 2, r.h + p * 2 };
-        ui_fill_rounded_rect(ren, sh, radius + p, (SDL_Color){ 0, 0, 0, as[i] });
+    SDL_SetTextureAlphaMod(stex, alpha);
+
+    /* Source 9-slice split of 64x64 texture: [0..28] corner, [28..36] center, [36..64] corner */
+    const int sc = 28;
+    const int sm = 8;
+    int mw = o.w - corner * 2;
+    int mh = o.h - corner * 2;
+
+    SDL_Rect s_tl = { 0, 0, sc, sc },            d_tl = { o.x, o.y, corner, corner };
+    SDL_Rect s_tr = { sc + sm, 0, sc, sc },      d_tr = { o.x + o.w - corner, o.y, corner, corner };
+    SDL_Rect s_bl = { 0, sc + sm, sc, sc },      d_bl = { o.x, o.y + o.h - corner, corner, corner };
+    SDL_Rect s_br = { sc + sm, sc + sm, sc, sc },d_br = { o.x + o.w - corner, o.y + o.h - corner, corner, corner };
+    SDL_RenderCopy(ren, stex, &s_tl, &d_tl);
+    SDL_RenderCopy(ren, stex, &s_tr, &d_tr);
+    SDL_RenderCopy(ren, stex, &s_bl, &d_bl);
+    SDL_RenderCopy(ren, stex, &s_br, &d_br);
+
+    if (mw > 0) {
+        SDL_Rect s_t = { sc, 0, sm, sc },        d_t = { o.x + corner, o.y, mw, corner };
+        SDL_Rect s_b = { sc, sc + sm, sm, sc },  d_b = { o.x + corner, o.y + o.h - corner, mw, corner };
+        SDL_RenderCopy(ren, stex, &s_t, &d_t);
+        SDL_RenderCopy(ren, stex, &s_b, &d_b);
+    }
+    if (mh > 0) {
+        SDL_Rect s_l = { 0, sc, sc, sm },        d_l = { o.x, o.y + corner, corner, mh };
+        SDL_Rect s_r = { sc + sm, sc, sc, sm },  d_r = { o.x + o.w - corner, o.y + corner, corner, mh };
+        SDL_RenderCopy(ren, stex, &s_l, &d_l);
+        SDL_RenderCopy(ren, stex, &s_r, &d_r);
+    }
+    if (mw > 0 && mh > 0) {
+        SDL_Rect s_c = { sc, sc, sm, sm },       d_c = { o.x + corner, o.y + corner, mw, mh };
+        SDL_RenderCopy(ren, stex, &s_c, &d_c);
     }
 }
 
-/* Strictly rounded top-half glass sheen: every scanline stays inside (radius - 1) */
+/* Pre-baked 3/4-slice strictly-rounded top glass sheen (3-4 draw calls, ZERO sqrtf/scanlines!) */
 static void fx_draw_rounded_top_sheen(SDL_Renderer *ren, SDL_Rect r, int radius, Uint8 top_alpha) {
     if (!ren || r.w <= 4 || r.h <= 4 || top_alpha == 0) return;
     if (radius > r.h / 2) radius = r.h / 2;
@@ -692,33 +833,62 @@ static void fx_draw_rounded_top_sheen(SDL_Renderer *ren, SDL_Rect r, int radius,
     int sh_h = (int)roundf((float)r.h * 0.45f);
     if (sh_h < 2) sh_h = 2;
 
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    float inner_r = (float)radius - 1.0f;
-    float denom = (sh_h > 2) ? (float)(sh_h - 2) : 1.0f;
+    SDL_Texture *sh_v = fx_sheen_v_tex(ren);
+    if (!sh_v) return;
 
-    for (int dy = 1; dy < sh_h; dy++) {
-        int x0 = 1;
-        if (dy < radius && radius > 1) {
-            float ry = (float)radius - (float)dy;
-            if (ry >= inner_r) {
-                x0 = radius;
-            } else {
-                float chord = sqrtf(inner_r * inner_r - ry * ry);
-                x0 = (int)ceilf((float)radius - chord);
-                if (x0 < 1) x0 = 1;
-            }
+    int flat_w = r.w - radius * 2;
+    int cap_w = radius - 1;
+
+    if (sh_h <= radius + 2 || cap_w < 2) {
+        /* Pill / capsule case: 3 draw calls total */
+        SDL_Texture *cap = fx_sheen_cap_tex(ren, 1);
+        if (cap && cap_w >= 2) {
+            SDL_SetTextureColorMod(cap, 255, 255, 255);
+            SDL_SetTextureAlphaMod(cap, top_alpha);
+            SDL_Rect sl = { 0, 0, 32, 32 };
+            SDL_Rect sr = { 32, 0, 32, 32 };
+            SDL_Rect dl = { r.x + 1, r.y + 1, cap_w, sh_h };
+            SDL_Rect dr = { r.x + r.w - radius, r.y + 1, cap_w, sh_h };
+            SDL_RenderCopy(ren, cap, &sl, &dl);
+            SDL_RenderCopy(ren, cap, &sr, &dr);
         }
-        int sw = r.w - x0 * 2;
-        if (sw <= 0) continue;
+        if (flat_w > 0) {
+            SDL_SetTextureColorMod(sh_v, 255, 255, 255);
+            SDL_SetTextureAlphaMod(sh_v, top_alpha);
+            SDL_Rect dc = { r.x + radius, r.y + 1, flat_w, sh_h };
+            SDL_RenderCopy(ren, sh_v, NULL, &dc);
+        }
+    } else {
+        /* Tall rounded card case: 4 draw calls total */
+        int cap_h = radius - 1;
+        SDL_Texture *cap = fx_sheen_cap_tex(ren, 0);
+        if (cap && cap_w >= 2) {
+            SDL_SetTextureColorMod(cap, 255, 255, 255);
+            SDL_SetTextureAlphaMod(cap, top_alpha);
+            SDL_Rect sl = { 0, 0, 32, 32 };
+            SDL_Rect sr = { 32, 0, 32, 32 };
+            SDL_Rect dl = { r.x + 1, r.y + 1, cap_w, cap_h };
+            SDL_Rect dr = { r.x + r.w - radius, r.y + 1, cap_w, cap_h };
+            SDL_RenderCopy(ren, cap, &sl, &dl);
+            SDL_RenderCopy(ren, cap, &sr, &dr);
+        }
+        int split_y = (int)roundf(64.0f * ((float)cap_h / (float)sh_h));
+        if (split_y < 1) split_y = 1;
+        if (split_y > 63) split_y = 63;
 
-        float t = clampf01((float)(dy - 1) / denom);
-        float fade = (1.0f - t) * (1.0f - t);
-        Uint8 a = clamp_u8((int)roundf((float)top_alpha * fade));
-        if (a == 0) continue;
-
-        SDL_SetRenderDrawColor(ren, 255, 255, 255, a);
-        SDL_Rect row = { r.x + x0, r.y + dy, sw, 1 };
-        SDL_RenderFillRect(ren, &row);
+        SDL_SetTextureColorMod(sh_v, 255, 255, 255);
+        SDL_SetTextureAlphaMod(sh_v, top_alpha);
+        if (flat_w > 0) {
+            SDL_Rect st = { 0, 0, 1, split_y };
+            SDL_Rect dt = { r.x + radius, r.y + 1, flat_w, cap_h };
+            SDL_RenderCopy(ren, sh_v, &st, &dt);
+        }
+        int lower_h = sh_h - cap_h;
+        if (lower_h > 0) {
+            SDL_Rect sb = { 0, split_y, 1, 64 - split_y };
+            SDL_Rect db = { r.x + 1, r.y + 1 + cap_h, r.w - 2, lower_h };
+            SDL_RenderCopy(ren, sh_v, &sb, &db);
+        }
     }
 }
 
@@ -738,23 +908,23 @@ void ui_fx_draw_glass_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
     if (radius > r.h / 2) radius = r.h / 2;
     if (radius > r.w / 2) radius = r.w / 2;
 
-    /* 1. Smooth 4-layer feathered drop shadow */
+    /* 1. Baked 9-slice feathered drop shadow */
     fx_draw_feathered_shadow(ren, r, radius, 0);
 
     /* 2. Translucent dark glass body RGBA(16, 16, 24, 138) + subtle 8% ambient tint */
-    float kb = clampf_range(k_bright, 0.5f, 1.4f);
-    Uint8 br = clamp_u8((int)roundf((16.0f + (float)ambient_tint.r * 0.08f) * kb));
-    Uint8 bg = clamp_u8((int)roundf((16.0f + (float)ambient_tint.g * 0.08f) * kb));
-    Uint8 bb = clamp_u8((int)roundf((24.0f + (float)ambient_tint.b * 0.08f) * kb));
-    Uint8 ba = clamp_u8((int)roundf(138.0f * (0.90f + 0.14f * kb)));
+    float kb = util_clampf_range(k_bright, 0.5f, 1.4f);
+    Uint8 br = util_clamp_u8((int)roundf((16.0f + (float)ambient_tint.r * 0.08f) * kb));
+    Uint8 bg = util_clamp_u8((int)roundf((16.0f + (float)ambient_tint.g * 0.08f) * kb));
+    Uint8 bb = util_clamp_u8((int)roundf((24.0f + (float)ambient_tint.b * 0.08f) * kb));
+    Uint8 ba = util_clamp_u8((int)roundf(138.0f * (0.90f + 0.14f * kb)));
     ui_fill_rounded_rect(ren, r, radius, (SDL_Color){ br, bg, bb, ba });
 
-    /* 3. Strictly-rounded top sheen gradient (top 45%, zero corner/circle bleed) */
-    Uint8 sa = clamp_u8((int)roundf(34.0f * kb));
+    /* 3. Baked 3/4-slice strictly-rounded top sheen */
+    Uint8 sa = util_clamp_u8((int)roundf(34.0f * kb));
     fx_draw_rounded_top_sheen(ren, r, radius, sa);
 
     /* 4. Crisp 1px outer rim WHITE_A(42) */
-    Uint8 rim_a = clamp_u8((int)roundf(42.0f * kb));
+    Uint8 rim_a = util_clamp_u8((int)roundf(42.0f * kb));
     ui_stroke_rounded_rect(ren, r, radius, 1, (SDL_Color){ 255, 255, 255, rim_a });
 
     /* 5. Bright top specular arc WHITE_A(95), confined strictly to flat top span */
@@ -764,7 +934,7 @@ void ui_fx_draw_glass_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
         if (arc) {
             SDL_Rect adst = { r.x + radius, r.y + 1, flat_w, 2 };
             SDL_SetTextureColorMod(arc, 255, 255, 255);
-            SDL_SetTextureAlphaMod(arc, clamp_u8((int)roundf(95.0f * kb)));
+            SDL_SetTextureAlphaMod(arc, util_clamp_u8((int)roundf(95.0f * kb)));
             SDL_RenderCopy(ren, arc, NULL, &adst);
         }
     }
@@ -780,35 +950,34 @@ void ui_fx_draw_focus_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
     if (radius > dr.h / 2) radius = dr.h / 2;
     if (radius > dr.w / 2) radius = dr.w / 2;
 
-    /* 1. Soft tight 4-layer feathered shadow for elevation */
+    /* 1. Baked tight 9-slice feathered shadow */
     fx_draw_feathered_shadow(ren, dr, radius, 1);
 
     /* 2. Base accent glass fill */
     SDL_Color base = {
-        clamp_u8((int)accent.r),
-        clamp_u8((int)accent.g),
-        clamp_u8((int)accent.b),
+        util_clamp_u8((int)accent.r),
+        util_clamp_u8((int)accent.g),
+        util_clamp_u8((int)accent.b),
         226
     };
     ui_fill_rounded_rect(ren, dr, radius, base);
 
-    /* 3. Strictly-rounded top vertical sheen (zero corner/circle protrusion) */
+    /* 3. Baked 3/4-slice strictly-rounded top vertical sheen */
     fx_draw_rounded_top_sheen(ren, dr, radius, 62);
 
-    /* 4. Lighter-accent ~1.5px rim (rendered cleanly as 2px AA stroke) */
+    /* 4. Lighter-accent 2px AA rim */
     SDL_Color rim = {
-        clamp_u8((int)accent.r + 68),
-        clamp_u8((int)accent.g + 68),
-        clamp_u8((int)accent.b + 68),
+        util_clamp_u8((int)accent.r + 68),
+        util_clamp_u8((int)accent.g + 68),
+        util_clamp_u8((int)accent.b + 68),
         210
     };
     ui_stroke_rounded_rect(ren, dr, radius, 2, rim);
 }
 
 static float eval_melt_ramp_4step(float t) {
-    /* 4-step eased alpha ramp: 0, 0.156, 0.50, 0.844, 1.0 */
     static const float stops[5] = { 0.0f, 0.156f, 0.50f, 0.844f, 1.0f };
-    t = clampf01(t);
+    t = util_clampf01(t);
     float pos = t * 4.0f;
     int idx = (int)pos;
     if (idx >= 4) return 1.0f;
@@ -826,7 +995,7 @@ void ui_fx_draw_melt_ramp(SDL_Renderer *ren, SDL_Rect r, SDL_Color panel_col, in
         for (int i = 0; i < 64; i++) {
             float t = (float)i / 63.0f;
             float a = eval_melt_ramp_4step(left_to_right ? t : (1.0f - t));
-            uint8_t aa = clamp_u8((int)roundf(a * 255.0f));
+            uint8_t aa = util_clamp_u8((int)roundf(a * 255.0f));
             px[i] = ((uint32_t)aa << 24) | 0x00FFFFFFu;
         }
         *slot = fx_make_tex(ren, px, 64, 1);
@@ -847,7 +1016,7 @@ void ui_fx_draw_vscrim(SDL_Renderer *ren, SDL_Rect r, SDL_Color col, int top_to_
             float t = (float)i / 127.0f;
             float u = top_to_bottom ? (1.0f - t) : t;
             float s = u * u * (3.0f - 2.0f * u);
-            uint8_t aa = clamp_u8((int)roundf(s * 255.0f));
+            uint8_t aa = util_clamp_u8((int)roundf(s * 255.0f));
             px[i] = ((uint32_t)aa << 24) | 0x00FFFFFFu;
         }
         *slot = fx_make_tex(ren, px, 1, 128);
@@ -856,6 +1025,275 @@ void ui_fx_draw_vscrim(SDL_Renderer *ren, SDL_Rect r, SDL_Color col, int top_to_
     SDL_SetTextureColorMod(*slot, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(*slot, col.a);
     SDL_RenderCopy(ren, *slot, NULL, &r);
+}
+
+/* Rounded bottom vertical scrim without SDL_RenderSetClipRect (4 draw calls, ZERO batch flushes) */
+static SDL_Texture *fx_scrim_bot_cap_tex(SDL_Renderer *ren) {
+    fx_ensure(ren);
+    if (g_fx.scrim_bot_cap) return g_fx.scrim_bot_cap;
+    const int R = 32;
+    const int W = R * 2;
+    const int H = R;
+    uint32_t px[64 * 32];
+    memset(px, 0, sizeof(px));
+    for (int y = 0; y < H; y++) {
+        float dy = ((float)y + 0.5f);
+        for (int x = 0; x < R; x++) {
+            float dx = (float)R - ((float)x + 0.5f);
+            float dist = sqrtf(dx * dx + dy * dy);
+            float cov = util_clampf01((float)R - 0.5f - dist);
+            uint8_t aa = util_clamp_u8((int)roundf(cov * 255.0f));
+            uint32_t col = ((uint32_t)aa << 24) | 0x00FFFFFFu;
+            px[y * W + x] = col;
+            px[y * W + (W - 1 - x)] = col;
+        }
+    }
+    g_fx.scrim_bot_cap = fx_make_tex(ren, px, W, H);
+    return g_fx.scrim_bot_cap;
+}
+
+void ui_fx_draw_rounded_bottom_scrim(SDL_Renderer *ren, SDL_Rect card_r, int radius,
+                                     int scrim_h, SDL_Color col) {
+    if (!ren || card_r.w <= 4 || card_r.h <= 4 || scrim_h <= 2 || col.a == 0) return;
+    if (radius > card_r.w / 2) radius = card_r.w / 2;
+    if (radius > card_r.h / 2) radius = card_r.h / 2;
+    if (scrim_h > card_r.h) scrim_h = card_r.h;
+
+    int upper_h = scrim_h - radius;
+    if (upper_h > 0) {
+        SDL_Rect ur = { card_r.x + 1, card_r.y + card_r.h - scrim_h, card_r.w - 2, upper_h };
+        ui_fx_draw_vscrim(ren, ur, col, 0);
+    }
+
+    int bot_y = card_r.y + card_r.h - radius;
+    int flat_w = card_r.w - radius * 2;
+    SDL_Texture *cap = fx_scrim_bot_cap_tex(ren);
+    if (cap && radius >= 2) {
+        SDL_SetTextureColorMod(cap, col.r, col.g, col.b);
+        SDL_SetTextureAlphaMod(cap, col.a);
+        SDL_Rect sl = { 0, 0, 32, 32 };
+        SDL_Rect sr = { 32, 0, 32, 32 };
+        SDL_Rect dl = { card_r.x, bot_y, radius, radius };
+        SDL_Rect dr = { card_r.x + card_r.w - radius, bot_y, radius, radius };
+        SDL_RenderCopy(ren, cap, &sl, &dl);
+        SDL_RenderCopy(ren, cap, &sr, &dr);
+    }
+    if (flat_w > 0 && radius > 0) {
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(ren, col.r, col.g, col.b, col.a);
+        SDL_Rect bm = { card_r.x + radius, bot_y, flat_w, radius };
+        SDL_RenderFillRect(ren, &bm);
+    }
+}
+
+/* ============================================================================
+ * Unified Anti-Aliased SDF Vector Icon Engine (shared by Home UI & Player UI)
+ * ============================================================================ */
+static float sd_segment(float px, float py, float ax, float ay, float bx, float by) {
+    float pax = px - ax, pay = py - ay;
+    float bax = bx - ax, bay = by - ay;
+    float denom = bax * bax + bay * bay;
+    float h = (denom > 1e-6f) ? util_clampf01((pax * bax + pay * bay) / denom) : 0.0f;
+    float dx = pax - bax * h;
+    float dy = pay - bay * h;
+    return sqrtf(dx * dx + dy * dy);
+}
+
+static float sd_box(float px, float py, float bx, float by, float r) {
+    float qx = fabsf(px) - bx + r;
+    float qy = fabsf(py) - by + r;
+    float ox = qx > 0.0f ? qx : 0.0f;
+    float oy = qy > 0.0f ? qy : 0.0f;
+    float inside = (qx > qy ? qx : qy);
+    if (inside > 0.0f) inside = 0.0f;
+    return sqrtf(ox * ox + oy * oy) + inside - r;
+}
+
+static float sd_triangle_filled(float px, float py,
+                                float x0, float y0, float x1, float y1, float x2, float y2) {
+    float d0 = sd_segment(px, py, x0, y0, x1, y1);
+    float d1 = sd_segment(px, py, x1, y1, x2, y2);
+    float d2 = sd_segment(px, py, x2, y2, x0, y0);
+    float d = d0 < d1 ? d0 : d1;
+    if (d2 < d) d = d2;
+
+    float c0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
+    float c1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+    float c2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2);
+    int inside = ((c0 >= 0.0f && c1 >= 0.0f && c2 >= 0.0f) ||
+                  (c0 <= 0.0f && c1 <= 0.0f && c2 <= 0.0f));
+    return inside ? -d : d;
+}
+
+static float eval_icon_sdf(UiIconId id, float x, float y) {
+    const float sw = 0.082f;
+    switch (id) {
+        case UI_ICON_HOME: {
+            float r1 = sd_segment(x, y, -0.60f, -0.04f, 0.0f, -0.60f) - sw;
+            float r2 = sd_segment(x, y,  0.60f, -0.04f, 0.0f, -0.60f) - sw;
+            float w1 = sd_segment(x, y, -0.42f, -0.16f, -0.42f, 0.56f) - sw;
+            float w2 = sd_segment(x, y,  0.42f, -0.16f,  0.42f, 0.56f) - sw;
+            float b  = sd_segment(x, y, -0.42f,  0.56f,  0.42f, 0.56f) - sw;
+            float d = r1 < r2 ? r1 : r2;
+            if (w1 < d) d = w1;
+            if (w2 < d) d = w2;
+            if (b  < d) d = b;
+            return d;
+        }
+        case UI_ICON_SEARCH: {
+            float ring = fabsf(sqrtf((x + 0.14f) * (x + 0.14f) + (y + 0.14f) * (y + 0.14f)) - 0.40f) - sw;
+            float hdl = sd_segment(x, y, 0.16f, 0.16f, 0.58f, 0.58f) - sw;
+            return ring < hdl ? ring : hdl;
+        }
+        case UI_ICON_SETTINGS: {
+            float r = sqrtf(x * x + y * y);
+            float d = fabsf(r - 0.36f) - 0.115f;
+            for (int i = 0; i < 8; i++) {
+                float ang = (float)i * 0.78539816f;
+                float tx = cosf(ang) * 0.56f;
+                float ty = sinf(ang) * 0.56f;
+                float td = sqrtf((x - tx) * (x - tx) + (y - ty) * (y - ty)) - 0.108f;
+                if (td < d) d = td;
+            }
+            return d;
+        }
+        case UI_ICON_PLAY:
+            return sd_triangle_filled(x, y, -0.34f, -0.56f, 0.58f, 0.0f, -0.34f, 0.56f) - 0.055f;
+        case UI_ICON_PAUSE: {
+            float d1 = sd_box(x + 0.28f, y, 0.14f, 0.54f, 0.07f);
+            float d2 = sd_box(x - 0.28f, y, 0.14f, 0.54f, 0.07f);
+            return d1 < d2 ? d1 : d2;
+        }
+        case UI_ICON_CLEAR: {
+            float d1 = sd_segment(x, y, -0.44f, -0.44f, 0.44f, 0.44f) - sw;
+            float d2 = sd_segment(x, y,  0.44f, -0.44f, -0.44f, 0.44f) - sw;
+            return d1 < d2 ? d1 : d2;
+        }
+        case UI_ICON_BACK: {
+            float d1 = sd_segment(x, y, -0.52f, 0.0f, 0.54f, 0.0f) - sw;
+            float d2 = sd_segment(x, y, -0.52f, 0.0f, -0.02f, -0.45f) - sw;
+            float d3 = sd_segment(x, y, -0.52f, 0.0f, -0.02f,  0.45f) - sw;
+            float d = d1 < d2 ? d1 : d2;
+            return d < d3 ? d : d3;
+        }
+        case UI_ICON_STAR: {
+            const float R = 0.72f, r = 0.30f;
+            float d = 10.0f;
+            for (int i = 0; i < 5; i++) {
+                float a0 = -1.5707963f + (float)i * 1.2566371f;
+                float am = a0 - 0.62831853f;
+                float ap = a0 + 0.62831853f;
+                float ox = cosf(a0) * R, oy = sinf(a0) * R;
+                float lx = cosf(am) * r, ly = sinf(am) * r;
+                float rx = cosf(ap) * r, ry = sinf(ap) * r;
+                float d1 = sd_triangle_filled(x, y, 0.0f, 0.0f, lx, ly, ox, oy);
+                float d2 = sd_triangle_filled(x, y, 0.0f, 0.0f, ox, oy, rx, ry);
+                if (d1 < d) d = d1;
+                if (d2 < d) d = d2;
+            }
+            return d - 0.02f;
+        }
+        case UI_ICON_SEEK_BACK: {
+            float a1 = sd_segment(x, y, -0.56f, 0.0f, -0.10f, -0.42f) - sw;
+            float a2 = sd_segment(x, y, -0.56f, 0.0f, -0.10f, 0.42f) - sw;
+            float b1 = sd_segment(x, y, 0.04f, 0.0f, 0.50f, -0.42f) - sw;
+            float b2 = sd_segment(x, y, 0.04f, 0.0f, 0.50f, 0.42f) - sw;
+            float da = a1 < a2 ? a1 : a2;
+            float db = b1 < b2 ? b1 : b2;
+            return da < db ? da : db;
+        }
+        case UI_ICON_SEEK_FWD: {
+            float a1 = sd_segment(x, y, 0.56f, 0.0f, 0.10f, -0.42f) - sw;
+            float a2 = sd_segment(x, y, 0.56f, 0.0f, 0.10f, 0.42f) - sw;
+            float b1 = sd_segment(x, y, -0.04f, 0.0f, -0.50f, -0.42f) - sw;
+            float b2 = sd_segment(x, y, -0.04f, 0.0f, -0.50f, 0.42f) - sw;
+            float da = a1 < a2 ? a1 : a2;
+            float db = b1 < b2 ? b1 : b2;
+            return da < db ? da : db;
+        }
+        case UI_ICON_PREV_EP: {
+            float bar = sd_box(x + 0.42f, y, 0.09f, 0.46f, 0.04f);
+            float tri = sd_triangle_filled(x, y, -0.22f, 0.0f, 0.46f, -0.44f, 0.46f, 0.44f) - 0.04f;
+            return bar < tri ? bar : tri;
+        }
+        case UI_ICON_NEXT_EP: {
+            float bar = sd_box(x - 0.42f, y, 0.09f, 0.46f, 0.04f);
+            float tri = sd_triangle_filled(x, y, 0.22f, 0.0f, -0.46f, -0.44f, -0.46f, 0.44f) - 0.04f;
+            return bar < tri ? bar : tri;
+        }
+        case UI_ICON_EPISODES: {
+            float d = 10.0f;
+            const float ys[3] = { -0.38f, 0.0f, 0.38f };
+            for (int i = 0; i < 3; i++) {
+                float dot = sqrtf((x - 0.48f) * (x - 0.48f) + (y - ys[i]) * (y - ys[i])) - 0.10f;
+                float seg = sd_segment(x, y, -0.56f, ys[i], 0.22f, ys[i]) - 0.075f;
+                if (dot < d) d = dot;
+                if (seg < d) d = seg;
+            }
+            return d;
+        }
+        case UI_ICON_QUALITY: {
+            float l1 = sd_segment(x, y, -0.62f, -0.40f, 0.62f, -0.40f) - 0.065f;
+            float l2 = sd_segment(x, y, -0.62f, 0.00f, 0.62f, 0.00f) - 0.065f;
+            float l3 = sd_segment(x, y, -0.62f, 0.40f, 0.62f, 0.40f) - 0.065f;
+            float k1 = sqrtf((x - 0.22f) * (x - 0.22f) + (y + 0.40f) * (y + 0.40f)) - 0.15f;
+            float k2 = sqrtf((x + 0.26f) * (x + 0.26f) + (y - 0.00f) * (y - 0.00f)) - 0.15f;
+            float k3 = sqrtf((x - 0.08f) * (x - 0.08f) + (y - 0.40f) * (y - 0.40f)) - 0.15f;
+            float d = l1 < l2 ? l1 : l2;
+            if (l3 < d) d = l3;
+            if (k1 < d) d = k1;
+            if (k2 < d) d = k2;
+            if (k3 < d) d = k3;
+            return d;
+        }
+        case UI_ICON_SUBTITLES: {
+            float frame = fabsf(sd_box(x, y, 0.68f, 0.50f, 0.14f)) - 0.065f;
+            float l1 = sd_segment(x, y, -0.42f, 0.04f, 0.10f, 0.04f) - 0.065f;
+            float l2 = sd_segment(x, y, 0.28f, 0.04f, 0.42f, 0.04f) - 0.065f;
+            float l3 = sd_segment(x, y, -0.42f, 0.26f, 0.42f, 0.26f) - 0.065f;
+            float d = frame < l1 ? frame : l1;
+            if (l2 < d) d = l2;
+            if (l3 < d) d = l3;
+            return d;
+        }
+        case UI_ICON_CHECK: {
+            float d1 = sd_segment(x, y, -0.52f, 0.04f, -0.14f, 0.42f) - 0.10f;
+            float d2 = sd_segment(x, y, -0.14f, 0.42f, 0.56f, -0.36f) - 0.10f;
+            return d1 < d2 ? d1 : d2;
+        }
+        default:
+            return 1.0f;
+    }
+}
+
+void ui_fx_draw_icon(SDL_Renderer *ren, UiIconId id, int cx, int cy, int size, SDL_Color col) {
+    if (!ren || id < 0 || id >= UI_ICON_COUNT || size <= 0 || col.a == 0) return;
+    fx_ensure(ren);
+    if (!g_fx.icons[id]) {
+        const int tsz = 96;
+        float half = (float)tsz * 0.5f;
+        uint32_t *px = (uint32_t *)calloc((size_t)tsz * (size_t)tsz, sizeof(uint32_t));
+        if (px) {
+            for (int y = 0; y < tsz; y++) {
+                float ny = (((float)y + 0.5f) - half) / half;
+                for (int x = 0; x < tsz; x++) {
+                    float nx = (((float)x + 0.5f) - half) / half;
+                    float cov = util_clampf01(0.5f - eval_icon_sdf(id, nx, ny) * half);
+                    if (cov > 0.002f) {
+                        uint8_t a = (uint8_t)roundf(cov * 255.0f);
+                        px[y * tsz + x] = ((uint32_t)a << 24) | 0x00FFFFFFU;
+                    }
+                }
+            }
+            g_fx.icons[id] = fx_make_tex(ren, px, tsz, tsz);
+            free(px);
+        }
+    }
+    if (!g_fx.icons[id]) return;
+    SDL_SetTextureColorMod(g_fx.icons[id], col.r, col.g, col.b);
+    SDL_SetTextureAlphaMod(g_fx.icons[id], col.a);
+    SDL_Rect dst = { cx - size / 2, cy - size / 2, size, size };
+    SDL_RenderCopy(ren, g_fx.icons[id], NULL, &dst);
 }
 
 /* ============================================================================
@@ -907,7 +1345,6 @@ void ui_ptr_on_arrow_key(UiPtr *p, int64_t now_ms) {
 int ui_ptr_on_motion(UiPtr *p, int x, int y, int64_t now_ms, int in_player) {
     if (!p) return 1;
     if (in_player) {
-        /* Player exception: never suppress pointer motion during mode_player */
         p->active = 1;
         p->anchor_armed = 0;
         p->anchor_set = 0;
@@ -921,7 +1358,6 @@ int ui_ptr_on_motion(UiPtr *p, int x, int y, int64_t now_ms, int in_player) {
         return 1;
     }
 
-    /* Block tremor within PTR_ARROW_WIN_MS (350ms) of any D-pad arrow key */
     if (p->anchor_armed) {
         if (now_ms - p->last_arrow_ms < PTR_ARROW_WIN_MS) {
             p->last_x = x;

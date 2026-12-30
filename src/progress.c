@@ -1,4 +1,5 @@
 #include "progress.h"
+#include "util.h"
 #include "../third_party/cJSON.h"
 
 #include <math.h>
@@ -6,117 +7,174 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define MAX_PROGRESS_ENTRIES 100
 
 static pthread_mutex_t g_prog_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_prog_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_prog_flushed_cond = PTHREAD_COND_INITIALIZER;
+
 static ProgressEntry g_entries[MAX_PROGRESS_ENTRIES];
 static int g_entry_count = 0;
 static char g_store_path[512] = "";
+static uint32_t g_prog_gen = 1;
 
-static int is_dir_writable(const char *dir) {
-    return dir && dir[0] && access(dir, W_OK | X_OK) == 0;
-}
+static int g_prog_dirty = 0;
+static int g_prog_writing = 0;
+static int g_prog_thread_started = 0;
+static int g_prog_thread_stop = 0;
+static pthread_t g_prog_thread;
 
-static void pick_store_path(const char *custom_path) {
-    if (custom_path && custom_path[0]) {
-        snprintf(g_store_path, sizeof(g_store_path), "%s", custom_path);
-        return;
-    }
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (is_dir_writable(xdg)) {
-        snprintf(g_store_path, sizeof(g_store_path), "%s/cinemana-native-progress.json", xdg);
-        return;
-    }
-    const char *home = getenv("HOME");
-    if (is_dir_writable(home)) {
-        snprintf(g_store_path, sizeof(g_store_path), "%s/.cinemana-native-progress.json", home);
-        return;
-    }
-    if (is_dir_writable("/media/developer")) {
-        snprintf(g_store_path, sizeof(g_store_path), "/media/developer/cinemana-native-progress.json");
-        return;
-    }
-    snprintf(g_store_path, sizeof(g_store_path), "/tmp/cinemana-native-progress.json");
-}
-
-static void persist_locked(void) {
-    if (!g_store_path[0]) return;
+static char *serialize_entries(const ProgressEntry *entries, int count) {
     cJSON *root = cJSON_CreateArray();
-    if (!root) return;
-
-    for (int i = 0; i < g_entry_count; i++) {
+    if (!root) return NULL;
+    for (int i = 0; i < count; i++) {
         cJSON *obj = cJSON_CreateObject();
         if (!obj) continue;
-        cJSON_AddStringToObject(obj, "id", g_entries[i].id);
-        if (g_entries[i].title[0]) cJSON_AddStringToObject(obj, "title", g_entries[i].title);
-        if (g_entries[i].poster_url[0]) cJSON_AddStringToObject(obj, "poster_url", g_entries[i].poster_url);
-        if (g_entries[i].year[0]) cJSON_AddStringToObject(obj, "year", g_entries[i].year);
-        cJSON_AddNumberToObject(obj, "kind", g_entries[i].kind ? g_entries[i].kind : 1);
-        cJSON_AddNumberToObject(obj, "current_sec", g_entries[i].current_sec);
-        cJSON_AddNumberToObject(obj, "duration_sec", g_entries[i].duration_sec);
-        cJSON_AddNumberToObject(obj, "percent", g_entries[i].percent);
-        cJSON_AddNumberToObject(obj, "updated_at", (double)g_entries[i].updated_at);
+        cJSON_AddStringToObject(obj, "id", entries[i].id);
+        if (entries[i].title[0]) cJSON_AddStringToObject(obj, "title", entries[i].title);
+        if (entries[i].poster_url[0]) cJSON_AddStringToObject(obj, "poster_url", entries[i].poster_url);
+        if (entries[i].year[0]) cJSON_AddStringToObject(obj, "year", entries[i].year);
+        cJSON_AddNumberToObject(obj, "kind", entries[i].kind ? entries[i].kind : 1);
+        cJSON_AddNumberToObject(obj, "current_sec", entries[i].current_sec);
+        cJSON_AddNumberToObject(obj, "duration_sec", entries[i].duration_sec);
+        cJSON_AddNumberToObject(obj, "percent", entries[i].percent);
+        cJSON_AddNumberToObject(obj, "updated_at", (double)entries[i].updated_at);
         cJSON_AddItemToArray(root, obj);
     }
-
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    if (!text) return;
+    return text;
+}
 
-    char tmp_path[560];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_store_path);
-    FILE *f = fopen(tmp_path, "wb");
-    if (f) {
-        size_t len = strlen(text);
-        int ok = (fwrite(text, 1, len, f) == len);
-        if (ok) {
-            if (fflush(f) != 0) ok = 0;
-            if (ok && fsync(fileno(f)) != 0) ok = 0;
+static void *progress_writer_loop(void *arg) {
+    (void)arg;
+    ProgressEntry *snap = (ProgressEntry *)malloc(sizeof(ProgressEntry) * MAX_PROGRESS_ENTRIES);
+    if (!snap) return NULL;
+
+    for (;;) {
+        int snap_count = 0;
+        char path_copy[512] = "";
+
+        pthread_mutex_lock(&g_prog_lock);
+        while (!g_prog_dirty && !g_prog_thread_stop) {
+            pthread_cond_wait(&g_prog_cond, &g_prog_lock);
         }
-        if (fclose(f) != 0) ok = 0;
-        if (ok) {
-            if (rename(tmp_path, g_store_path) != 0) {
-                unlink(tmp_path);
+        if (!g_prog_dirty && g_prog_thread_stop) {
+            pthread_mutex_unlock(&g_prog_lock);
+            break;
+        }
+        g_prog_dirty = 0;
+        g_prog_writing = 1;
+        snap_count = g_entry_count;
+        if (snap_count > MAX_PROGRESS_ENTRIES) snap_count = MAX_PROGRESS_ENTRIES;
+        if (snap_count > 0) memcpy(snap, g_entries, (size_t)snap_count * sizeof(ProgressEntry));
+        snprintf(path_copy, sizeof(path_copy), "%s", g_store_path);
+        pthread_mutex_unlock(&g_prog_lock);
+
+        if (path_copy[0]) {
+            char *text = serialize_entries(snap, snap_count);
+            if (text) {
+                util_atomic_write_file(path_copy, text, strlen(text), 1);
+                free(text);
             }
-        } else {
-            unlink(tmp_path);
+        }
+
+        pthread_mutex_lock(&g_prog_lock);
+        g_prog_writing = 0;
+        if (!g_prog_dirty) {
+            pthread_cond_broadcast(&g_prog_flushed_cond);
+        }
+        pthread_mutex_unlock(&g_prog_lock);
+    }
+
+    free(snap);
+    return NULL;
+}
+
+static void ensure_writer_started_locked(void) {
+    if (g_prog_thread_started) return;
+    g_prog_thread_stop = 0;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    if (pthread_create(&g_prog_thread, &attr, progress_writer_loop, NULL) == 0) {
+        g_prog_thread_started = 1;
+    }
+    pthread_attr_destroy(&attr);
+}
+
+static void schedule_persist_locked(void) {
+    g_prog_gen++;
+    if (!g_store_path[0]) return;
+    ensure_writer_started_locked();
+    if (g_prog_thread_started) {
+        g_prog_dirty = 1;
+        pthread_cond_signal(&g_prog_cond);
+    } else {
+        /* Fallback if thread creation failed */
+        char *text = serialize_entries(g_entries, g_entry_count);
+        if (text) {
+            util_atomic_write_file(g_store_path, text, strlen(text), 1);
+            free(text);
         }
     }
-    free(text);
+}
+
+static void wait_flush_locked(void) {
+    if (!g_prog_thread_started) return;
+    if (g_prog_dirty) pthread_cond_signal(&g_prog_cond);
+    while (g_prog_dirty || g_prog_writing) {
+        pthread_cond_wait(&g_prog_flushed_cond, &g_prog_lock);
+    }
+}
+
+void progress_flush_sync(void) {
+    pthread_mutex_lock(&g_prog_lock);
+    wait_flush_locked();
+    pthread_mutex_unlock(&g_prog_lock);
+}
+
+void progress_shutdown(void) {
+    pthread_t tid;
+    int do_join = 0;
+    pthread_mutex_lock(&g_prog_lock);
+    if (g_prog_thread_started) {
+        wait_flush_locked();
+        g_prog_thread_stop = 1;
+        pthread_cond_signal(&g_prog_cond);
+        tid = g_prog_thread;
+        g_prog_thread_started = 0;
+        do_join = 1;
+    }
+    pthread_mutex_unlock(&g_prog_lock);
+    if (do_join) {
+        pthread_join(tid, NULL);
+    }
+}
+
+uint32_t progress_generation(void) {
+    return __atomic_load_n(&g_prog_gen, __ATOMIC_ACQUIRE);
 }
 
 void progress_init(const char *custom_path) {
     pthread_mutex_lock(&g_prog_lock);
+    /* Wait for any pending async write from previous session before reloading */
+    wait_flush_locked();
+    ensure_writer_started_locked();
+
     g_entry_count = 0;
-    pick_store_path(custom_path);
+    g_prog_gen++;
+    util_pick_config_path(custom_path, "cinemana-native-progress.json",
+                          g_store_path, sizeof(g_store_path));
 
-    FILE *f = fopen(g_store_path, "rb");
-    if (!f) {
-        pthread_mutex_unlock(&g_prog_lock);
-        return;
-    }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 512 * 1024) {
-        fclose(f);
-        pthread_mutex_unlock(&g_prog_lock);
-        return;
-    }
-
-    char *buf = (char *)malloc((size_t)sz + 1);
+    size_t rd = 0;
+    char *buf = util_read_file_text(g_store_path, 512 * 1024, &rd);
     if (!buf) {
-        fclose(f);
         pthread_mutex_unlock(&g_prog_lock);
         return;
     }
-    size_t rd = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[rd] = '\0';
 
     cJSON *root = cJSON_ParseWithLength(buf, rd);
     free(buf);
@@ -130,39 +188,28 @@ void progress_init(const char *custom_path) {
     cJSON_ArrayForEach(el, root) {
         if (g_entry_count >= MAX_PROGRESS_ENTRIES) break;
         if (!cJSON_IsObject(el)) continue;
-        const cJSON *id = cJSON_GetObjectItemCaseSensitive(el, "id");
-        const cJSON *title = cJSON_GetObjectItemCaseSensitive(el, "title");
-        const cJSON *poster = cJSON_GetObjectItemCaseSensitive(el, "poster_url");
-        const cJSON *year = cJSON_GetObjectItemCaseSensitive(el, "year");
-        const cJSON *kind = cJSON_GetObjectItemCaseSensitive(el, "kind");
-        const cJSON *cur = cJSON_GetObjectItemCaseSensitive(el, "current_sec");
-        const cJSON *dur = cJSON_GetObjectItemCaseSensitive(el, "duration_sec");
-        const cJSON *pct = cJSON_GetObjectItemCaseSensitive(el, "percent");
-        const cJSON *upd = cJSON_GetObjectItemCaseSensitive(el, "updated_at");
-        if (!cJSON_IsString(id) || !id->valuestring || !id->valuestring[0]) continue;
-        if (!cJSON_IsNumber(cur) || !isfinite(cur->valuedouble) || cur->valuedouble < 5.0) continue;
+        const char *id = util_json_str(el, "id");
+        double cur = util_json_double(el, "current_sec", -1.0);
+        if (!id || cur < 5.0) continue;
 
         ProgressEntry e;
         memset(&e, 0, sizeof(e));
-        snprintf(e.id, sizeof(e.id), "%s", id->valuestring);
-        if (cJSON_IsString(title) && title->valuestring) {
-            snprintf(e.title, sizeof(e.title), "%s", title->valuestring);
-        }
-        if (cJSON_IsString(poster) && poster->valuestring) {
-            snprintf(e.poster_url, sizeof(e.poster_url), "%s", poster->valuestring);
-        }
-        if (cJSON_IsString(year) && year->valuestring) {
-            snprintf(e.year, sizeof(e.year), "%s", year->valuestring);
-        }
-        e.kind = (cJSON_IsNumber(kind) && (int)kind->valuedouble == 2) ? 2 : 1;
-        e.current_sec = cur->valuedouble;
-        e.duration_sec = (cJSON_IsNumber(dur) && isfinite(dur->valuedouble) && dur->valuedouble > 0.0)
-                             ? dur->valuedouble : 0.0;
-        int epct = (cJSON_IsNumber(pct) && isfinite(pct->valuedouble)) ? (int)pct->valuedouble : 1;
+        snprintf(e.id, sizeof(e.id), "%s", id);
+        const char *title = util_json_str(el, "title");
+        const char *poster = util_json_str(el, "poster_url");
+        const char *year = util_json_str(el, "year");
+        if (title) snprintf(e.title, sizeof(e.title), "%s", title);
+        if (poster) snprintf(e.poster_url, sizeof(e.poster_url), "%s", poster);
+        if (year) snprintf(e.year, sizeof(e.year), "%s", year);
+        e.kind = (util_json_int(el, "kind", 1) == 2) ? 2 : 1;
+        e.current_sec = cur;
+        double dur = util_json_double(el, "duration_sec", 0.0);
+        e.duration_sec = (dur > 0.0) ? dur : 0.0;
+        int epct = util_json_int(el, "percent", 1);
         if (epct < 1) epct = 1;
         if (epct > 99) epct = 99;
         e.percent = epct;
-        e.updated_at = (cJSON_IsNumber(upd) && isfinite(upd->valuedouble)) ? (long long)upd->valuedouble : 0;
+        e.updated_at = (long long)util_json_double(el, "updated_at", 0.0);
         g_entries[g_entry_count++] = e;
     }
     cJSON_Delete(root);
@@ -189,6 +236,8 @@ void progress_save_meta(const char *id, const char *title, const char *poster_ur
                         double current_sec, double duration_sec) {
     if (!id || !id[0] || !isfinite(current_sec) || !isfinite(duration_sec) || duration_sec < 10.0) return;
     double ratio = current_sec / duration_sec;
+    long long cur_whole = (long long)current_sec;
+    long long dur_whole = (long long)duration_sec;
 
     pthread_mutex_lock(&g_prog_lock);
     int idx = -1;
@@ -200,19 +249,27 @@ void progress_save_meta(const char *id, const char *title, const char *poster_ur
     }
 
     if (ratio >= 0.93) {
-        /* Completed -> clear saved resume entry */
         if (idx >= 0) {
             for (int j = idx; j + 1 < g_entry_count; j++) {
                 g_entries[j] = g_entries[j + 1];
             }
             g_entry_count--;
-            persist_locked();
+            schedule_persist_locked();
         }
         pthread_mutex_unlock(&g_prog_lock);
         return;
     }
 
     if (current_sec < 5.0) {
+        pthread_mutex_unlock(&g_prog_lock);
+        return;
+    }
+
+    /* Skip redundant disk writes when playback is paused at the exact same second */
+    if (idx == 0 &&
+        (long long)g_entries[0].current_sec == cur_whole &&
+        (long long)g_entries[0].duration_sec == dur_whole &&
+        (!title || !title[0] || strcmp(g_entries[0].title, title) == 0)) {
         pthread_mutex_unlock(&g_prog_lock);
         return;
     }
@@ -230,8 +287,8 @@ void progress_save_meta(const char *id, const char *title, const char *poster_ur
     if (year && year[0]) snprintf(e.year, sizeof(e.year), "%s", year);
     if (kind == 1 || kind == 2) e.kind = kind;
 
-    e.current_sec = (double)((long long)current_sec);
-    e.duration_sec = (double)((long long)duration_sec);
+    e.current_sec = (double)cur_whole;
+    e.duration_sec = (double)dur_whole;
     int pct = (int)(ratio * 100.0 + 0.5);
     if (pct < 1) pct = 1;
     if (pct > 99) pct = 99;
@@ -251,7 +308,7 @@ void progress_save_meta(const char *id, const char *title, const char *poster_ur
         g_entries[0] = e;
     }
 
-    persist_locked();
+    schedule_persist_locked();
     pthread_mutex_unlock(&g_prog_lock);
 }
 
@@ -273,6 +330,6 @@ int progress_list_recent(ProgressEntry *out, int max_count) {
 void progress_clear_all(void) {
     pthread_mutex_lock(&g_prog_lock);
     g_entry_count = 0;
-    persist_locked();
+    schedule_persist_locked();
     pthread_mutex_unlock(&g_prog_lock);
 }

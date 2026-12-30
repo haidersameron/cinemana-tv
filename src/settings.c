@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "util.h"
 #include "../third_party/cJSON.h"
 
 #include <ctype.h>
@@ -6,38 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static pthread_mutex_t g_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static AppSettings g_settings;
 static int g_settings_ready = 0;
 static char g_store_path[512] = "";
-
-static int is_dir_writable(const char *dir) {
-    return dir && dir[0] && access(dir, W_OK | X_OK) == 0;
-}
-
-static void pick_store_path(const char *custom_path) {
-    if (custom_path && custom_path[0]) {
-        snprintf(g_store_path, sizeof(g_store_path), "%s", custom_path);
-        return;
-    }
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (is_dir_writable(xdg)) {
-        snprintf(g_store_path, sizeof(g_store_path), "%s/cinemana-native-settings.json", xdg);
-        return;
-    }
-    const char *home = getenv("HOME");
-    if (is_dir_writable(home)) {
-        snprintf(g_store_path, sizeof(g_store_path), "%s/.cinemana-native-settings.json", home);
-        return;
-    }
-    if (is_dir_writable("/media/developer")) {
-        snprintf(g_store_path, sizeof(g_store_path), "/media/developer/cinemana-native-settings.json");
-        return;
-    }
-    snprintf(g_store_path, sizeof(g_store_path), "/tmp/cinemana-native-settings.json");
-}
 
 static void trim_and_copy(char *dst, size_t cap, const char *src, int lowercase) {
     if (!dst || cap == 0) return;
@@ -122,63 +96,23 @@ static void persist_locked(void) {
     cJSON_Delete(root);
     if (!text) return;
 
-    char tmp_path[560];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_store_path);
-    FILE *f = fopen(tmp_path, "wb");
-    if (f) {
-        size_t len = strlen(text);
-        int ok = (fwrite(text, 1, len, f) == len);
-        if (ok) {
-            if (fflush(f) != 0) ok = 0;
-            if (ok && fsync(fileno(f)) != 0) ok = 0;
-        }
-        if (fclose(f) != 0) ok = 0;
-        if (ok) {
-            if (rename(tmp_path, g_store_path) != 0) unlink(tmp_path);
-        } else {
-            unlink(tmp_path);
-        }
-    }
+    util_atomic_write_file(g_store_path, text, strlen(text), 1);
     free(text);
-}
-
-static int json_bool_or_int(const cJSON *obj, const char *key, int def_val) {
-    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsBool(it)) return cJSON_IsTrue(it) ? 1 : 0;
-    if (cJSON_IsNumber(it)) return (int)it->valuedouble;
-    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) return atoi(it->valuestring);
-    return def_val;
 }
 
 void settings_init(const char *custom_path) {
     pthread_mutex_lock(&g_settings_lock);
     settings_defaults(&g_settings);
     g_settings_ready = 1;
-    pick_store_path(custom_path);
+    util_pick_config_path(custom_path, "cinemana-native-settings.json",
+                          g_store_path, sizeof(g_store_path));
 
-    FILE *f = fopen(g_store_path, "rb");
-    if (!f) {
-        pthread_mutex_unlock(&g_settings_lock);
-        return;
-    }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 64 * 1024) {
-        fclose(f);
-        pthread_mutex_unlock(&g_settings_lock);
-        return;
-    }
-
-    char *buf = (char *)malloc((size_t)sz + 1);
+    size_t rd = 0;
+    char *buf = util_read_file_text(g_store_path, 64 * 1024, &rd);
     if (!buf) {
-        fclose(f);
         pthread_mutex_unlock(&g_settings_lock);
         return;
     }
-    size_t rd = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[rd] = '\0';
 
     cJSON *root = cJSON_ParseWithLength(buf, rd);
     free(buf);
@@ -188,20 +122,16 @@ void settings_init(const char *custom_path) {
         return;
     }
 
-    const cJSON *pq = cJSON_GetObjectItemCaseSensitive(root, "preferred_quality");
-    if (cJSON_IsString(pq) && pq->valuestring) {
-        snprintf(g_settings.preferred_quality, sizeof(g_settings.preferred_quality), "%s", pq->valuestring);
-    }
-    const cJSON *pl = cJSON_GetObjectItemCaseSensitive(root, "preferred_sub_lang");
-    if (cJSON_IsString(pl) && pl->valuestring) {
-        snprintf(g_settings.preferred_sub_lang, sizeof(g_settings.preferred_sub_lang), "%s", pl->valuestring);
-    }
-    g_settings.sub_enabled = json_bool_or_int(root, "sub_enabled", g_settings.sub_enabled);
-    g_settings.sub_size_level = json_bool_or_int(root, "sub_size_level", g_settings.sub_size_level);
-    g_settings.seek_step_sec = json_bool_or_int(root, "seek_step_sec", g_settings.seek_step_sec);
-    g_settings.auto_play_next_episode = json_bool_or_int(root, "auto_play_next_episode", g_settings.auto_play_next_episode);
-    g_settings.video_scale_mode = json_bool_or_int(root, "video_scale_mode", g_settings.video_scale_mode);
-    g_settings.show_dev_hud = json_bool_or_int(root, "show_dev_hud", g_settings.show_dev_hud);
+    const char *pq = util_json_str(root, "preferred_quality");
+    if (pq) snprintf(g_settings.preferred_quality, sizeof(g_settings.preferred_quality), "%s", pq);
+    const char *pl = util_json_str(root, "preferred_sub_lang");
+    if (pl) snprintf(g_settings.preferred_sub_lang, sizeof(g_settings.preferred_sub_lang), "%s", pl);
+    g_settings.sub_enabled = util_json_int(root, "sub_enabled", g_settings.sub_enabled);
+    g_settings.sub_size_level = util_json_int(root, "sub_size_level", g_settings.sub_size_level);
+    g_settings.seek_step_sec = util_json_int(root, "seek_step_sec", g_settings.seek_step_sec);
+    g_settings.auto_play_next_episode = util_json_int(root, "auto_play_next_episode", g_settings.auto_play_next_episode);
+    g_settings.video_scale_mode = util_json_int(root, "video_scale_mode", g_settings.video_scale_mode);
+    g_settings.show_dev_hud = util_json_int(root, "show_dev_hud", g_settings.show_dev_hud);
 
     cJSON_Delete(root);
     settings_sanitize(&g_settings);

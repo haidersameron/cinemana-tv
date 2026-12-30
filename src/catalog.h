@@ -23,6 +23,8 @@ typedef struct {
     CatalogItem *items;
     int count;
     int capacity;
+    int *hash_slots;  /* open-addressed dedup index table (item_idx + 1, 0 = empty) */
+    int hash_cap;     /* power-of-2 capacity of hash_slots */
     int next_page;    /* 0-based page counter for page-based endpoints */
     int next_offset;  /* offset counter for videosByCategory */
     int has_more;     /* 1 while server may have more pages, 0 when exhausted */
@@ -147,6 +149,10 @@ typedef struct {
     int seasons[MAX_SERIES_SEASONS];  /* distinct sorted season numbers */
     int season_count;
     int active_season_idx;
+    int cached_ep_indices[512];       /* cached filtered+sorted episode indices for active season */
+    int cached_ep_count;
+    int cached_ep_season;
+    int ep_cache_valid;
     unsigned seq;
 } SeriesDetailState;
 
@@ -165,12 +171,16 @@ void series_detail_rebuild_seasons(SeriesDetailState *sd);
 int series_detail_filter_episodes_by_season(const SeriesDetailState *sd, int season_num,
                                             int *out_indices, int max_out);
 int series_detail_filter_episodes(const SeriesDetailState *sd, int *out_indices, int max_out);
+int series_detail_get_cached_episodes(SeriesDetailState *sd, const int **out_indices);
 int series_detail_find_adjacent_episode(const SeriesDetailState *sd,
                                         int cur_season, int cur_ep, int dir,
                                         CatalogItem *out);
 
 double catalog_json_double(const struct cJSON *obj, const char *key, double def_val);
 int catalog_json_bool(const struct cJSON *obj, const char *key, int def_val);
+
+/* Shared Cinemana poster URL extractor & normalizer (21 direct keys + nested objects). */
+int catalog_extract_poster_url(const struct cJSON *el, char *out, size_t cap);
 
 /* Shared Cinemana catalog item parser (nb / video_id / id, titles, year, stars, poster, kind). */
 int catalog_parse_item(const struct cJSON *el, int default_kind, CatalogItem *out);

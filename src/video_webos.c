@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "video_webos.h"
+#include "util.h"
 #include "../third_party/cJSON.h"
 
 #include <SDL2/SDL.h>
@@ -99,10 +100,8 @@ const char *video_state_name(VideoState st) {
     }
 }
 
-static int64_t now_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+static inline int64_t now_mono_ms(void) {
+    return util_now_mono_ms();
 }
 
 static double sim_current_sec_locked(void) {

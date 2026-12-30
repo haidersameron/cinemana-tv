@@ -1,5 +1,6 @@
 #include "text.h"
 #include "arabic.h"
+#include "util.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "../third_party/stb_truetype.h"
@@ -10,8 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TEXT_CACHE_SLOTS 256
-#define TEXT_KEY_MAX 680
+/* Console Mode: 512-entry LRU cache backed by 1024-bucket open-addressed O(1) hash table */
+#define TEXT_CACHE_SLOTS   512
+#define TEXT_HASH_BUCKETS  1024
+#define TEXT_HASH_MASK     (TEXT_HASH_BUCKETS - 1)
+#define TEXT_KEY_MAX       660
 
 typedef struct {
     unsigned char *data;
@@ -20,7 +24,10 @@ typedef struct {
 } FontFace;
 
 typedef struct {
-    char key[TEXT_KEY_MAX];
+    char utf8[TEXT_KEY_MAX];
+    int px_size;
+    int weight;
+    int shadow;
     uint64_t hash;
     SDL_Texture *tex;
     int w;
@@ -37,16 +44,88 @@ struct TextEngine {
     SDL_Renderer *ren;
     FontFace faces[3]; /* 0=Regular, 1=Medium, 2=Bold */
     TextCacheEntry cache[TEXT_CACHE_SLOTS];
+    int16_t buckets[TEXT_HASH_BUCKETS]; /* slot index 0..511, -1=empty, -2=tombstone */
+    int bucket_tombstones;
+    int cache_count;
     uint64_t clock;
+
+    /* Persistent scratch buffers eliminating per-line & per-glyph malloc/free */
+    unsigned char *alpha_buf;
+    size_t alpha_cap;
+    unsigned char *tmp_buf;
+    size_t tmp_cap;
+    uint32_t *rgba_buf;
+    size_t rgba_cap;
+    unsigned char *glyph_buf;
+    size_t glyph_cap;
 };
 
-static uint64_t fnv1a_hash(const char *s) {
-    uint64_t h = 1469598103934665603ULL;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+static uint64_t text_key_hash(int px_size, int weight, int shadow, const char *utf8) {
+    uint64_t h = UTIL_FNV1A_64_OFFSET;
+    uint32_t meta = ((uint32_t)(px_size & 0xFFFF) << 4) |
+                    ((uint32_t)(weight & 0x7) << 1) |
+                    (uint32_t)(shadow ? 1 : 0);
+    h = util_fnv1a_64_bytes(&meta, sizeof(meta), h);
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; p++) {
         h ^= (uint64_t)(*p);
-        h *= 1099511628211ULL;
+        h *= UTIL_FNV1A_64_PRIME;
     }
     return h;
+}
+
+static void hash_rebuild(TextEngine *te) {
+    for (int i = 0; i < TEXT_HASH_BUCKETS; i++) te->buckets[i] = -1;
+    te->bucket_tombstones = 0;
+    for (int s = 0; s < TEXT_CACHE_SLOTS; s++) {
+        if (!te->cache[s].in_use) continue;
+        int pos = (int)(te->cache[s].hash & TEXT_HASH_MASK);
+        while (te->buckets[pos] >= 0) pos = (pos + 1) & TEXT_HASH_MASK;
+        te->buckets[pos] = (int16_t)s;
+    }
+}
+
+static int hash_find(const TextEngine *te, uint64_t h, int px_size, int weight, int shadow, const char *utf8) {
+    int pos = (int)(h & TEXT_HASH_MASK);
+    for (int probe = 0; probe < TEXT_HASH_BUCKETS; probe++) {
+        int16_t slot = te->buckets[pos];
+        if (slot == -1) return -1;
+        if (slot >= 0) {
+            const TextCacheEntry *e = &te->cache[slot];
+            if (e->in_use && e->hash == h &&
+                e->px_size == px_size && e->weight == weight && e->shadow == shadow &&
+                strcmp(e->utf8, utf8) == 0) {
+                return (int)slot;
+            }
+        }
+        pos = (pos + 1) & TEXT_HASH_MASK;
+    }
+    return -1;
+}
+
+static void hash_remove_slot(TextEngine *te, int slot) {
+    if (slot < 0 || slot >= TEXT_CACHE_SLOTS || !te->cache[slot].in_use) return;
+    int pos = (int)(te->cache[slot].hash & TEXT_HASH_MASK);
+    for (int probe = 0; probe < TEXT_HASH_BUCKETS; probe++) {
+        int16_t cur = te->buckets[pos];
+        if (cur == -1) break;
+        if (cur == (int16_t)slot) {
+            te->buckets[pos] = -2; /* tombstone */
+            te->bucket_tombstones++;
+            break;
+        }
+        pos = (pos + 1) & TEXT_HASH_MASK;
+    }
+}
+
+static void hash_insert_slot(TextEngine *te, int slot) {
+    if (te->bucket_tombstones > 192) {
+        hash_rebuild(te);
+        return;
+    }
+    int pos = (int)(te->cache[slot].hash & TEXT_HASH_MASK);
+    while (te->buckets[pos] >= 0) pos = (pos + 1) & TEXT_HASH_MASK;
+    if (te->buckets[pos] == -2 && te->bucket_tombstones > 0) te->bucket_tombstones--;
+    te->buckets[pos] = (int16_t)slot;
 }
 
 static int load_font_face(FontFace *face, const char *path) {
@@ -94,6 +173,7 @@ TextEngine *text_engine_create_multi(SDL_Renderer *renderer,
     TextEngine *te = (TextEngine *)calloc(1, sizeof(TextEngine));
     if (!te) return NULL;
     te->ren = renderer;
+    for (int i = 0; i < TEXT_HASH_BUCKETS; i++) te->buckets[i] = -1;
 
     load_font_face(&te->faces[TEXT_WEIGHT_REGULAR], reg_path);
     if (med_path && (!reg_path || strcmp(med_path, reg_path) != 0)) {
@@ -120,6 +200,14 @@ static const stbtt_fontinfo *pick_font(const TextEngine *te, TextWeight w) {
     return NULL;
 }
 
+void text_engine_release_scratch(TextEngine *te) {
+    if (!te) return;
+    free(te->alpha_buf); te->alpha_buf = NULL; te->alpha_cap = 0;
+    free(te->tmp_buf);   te->tmp_buf = NULL;   te->tmp_cap = 0;
+    free(te->rgba_buf);  te->rgba_buf = NULL;  te->rgba_cap = 0;
+    free(te->glyph_buf); te->glyph_buf = NULL; te->glyph_cap = 0;
+}
+
 void text_engine_clear_cache(TextEngine *te) {
     if (!te) return;
     for (int i = 0; i < TEXT_CACHE_SLOTS; i++) {
@@ -129,11 +217,15 @@ void text_engine_clear_cache(TextEngine *te) {
         }
         te->cache[i].in_use = 0;
     }
+    for (int i = 0; i < TEXT_HASH_BUCKETS; i++) te->buckets[i] = -1;
+    te->bucket_tombstones = 0;
+    te->cache_count = 0;
 }
 
 void text_engine_destroy(TextEngine *te) {
     if (!te) return;
     text_engine_clear_cache(te);
+    text_engine_release_scratch(te);
     for (int i = 0; i < 3; i++) {
         free(te->faces[i].data);
         te->faces[i].data = NULL;
@@ -152,6 +244,38 @@ static int text_resolve_glyph(const stbtt_fontinfo *fi, uint32_t cp) {
         }
     }
     return gid;
+}
+
+typedef struct {
+    int glyph;
+    int ipen_x;
+    int x0;
+    int y0;
+    int gw;
+    int gh;
+    float shift_x;
+} GlyphRun;
+
+static int ensure_u8_buf(unsigned char **buf, size_t *cap, size_t need) {
+    if (*cap >= need && *buf) return 1;
+    size_t ncap = (*cap > 0) ? *cap : 32768;
+    while (ncap < need) ncap *= 2;
+    unsigned char *nb = (unsigned char *)realloc(*buf, ncap);
+    if (!nb) return 0;
+    *buf = nb;
+    *cap = ncap;
+    return 1;
+}
+
+static int ensure_u32_buf(uint32_t **buf, size_t *cap, size_t need_elems) {
+    if (*cap >= need_elems && *buf) return 1;
+    size_t ncap = (*cap > 0) ? *cap : 32768;
+    while (ncap < need_elems) ncap *= 2;
+    uint32_t *nb = (uint32_t *)realloc(*buf, ncap * sizeof(uint32_t));
+    if (!nb) return 0;
+    *buf = nb;
+    *cap = ncap;
+    return 1;
 }
 
 static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
@@ -181,46 +305,15 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
     int vmid = (pad + baseline) - (int)roundf(0.32f * (float)px_size);
     int line_h = (int)ceilf(1.28f * (float)px_size);
 
-    /* Pass 1: measure exact float width (no integer rounding between Arabic glyphs) */
+    /* Single measurement pass storing all glyph metrics & subpixel boxes on stack */
+    GlyphRun runs[260];
+    int run_count = 0;
     float pen_x = (float)pad;
     float max_x = (float)pad;
     const char *p = visual_utf8;
     int prev_glyph = 0;
-    int glyph_count = 0;
-    while (*p && glyph_count < 260) {
-        uint32_t cp = utf8_next(&p);
-        if (cp == 0) break;
-        int g = text_resolve_glyph(fi, cp);
-        if (g == 0) continue;
-        if (prev_glyph) {
-            int kern = stbtt_GetGlyphKernAdvance(fi, prev_glyph, g);
-            pen_x += (float)kern * scale;
-        }
-        int adv = 0, lsb = 0;
-        stbtt_GetGlyphHMetrics(fi, g, &adv, &lsb);
-        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        stbtt_GetGlyphBitmapBox(fi, g, scale, scale, &x0, &y0, &x1, &y1);
-        float right_edge = pen_x + (float)x1;
-        if (right_edge > max_x) max_x = right_edge;
-        pen_x += (float)adv * scale;
-        if (pen_x > max_x) max_x = pen_x;
-        prev_glyph = g;
-        glyph_count++;
-    }
 
-    int total_w = (int)ceilf(max_x) + pad + 2;
-    if (total_w <= pad * 2 + 2) return NULL;
-    if (total_w > 1900) total_w = 1900;
-
-    unsigned char *alpha_buf = (unsigned char *)calloc((size_t)total_w * (size_t)tex_h, 1);
-    if (!alpha_buf) return NULL;
-
-    /* Pass 2: rasterize glyphs with float pen_x + subpixel X shift to prevent Arabic letter gaps */
-    pen_x = (float)pad;
-    p = visual_utf8;
-    prev_glyph = 0;
-    glyph_count = 0;
-    while (*p && glyph_count < 260) {
+    while (*p && run_count < 260) {
         uint32_t cp = utf8_next(&p);
         if (cp == 0) break;
         int g = text_resolve_glyph(fi, cp);
@@ -234,51 +327,72 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
 
         int ipen_x = (int)floorf(pen_x);
         float shift_x = pen_x - (float)ipen_x;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        stbtt_GetGlyphBitmapBoxSubpixel(fi, g, scale, scale, shift_x, 0.0f, &x0, &y0, &x1, &y1);
 
-        int gw = 0, gh = 0, gx0 = 0, gy0 = 0;
-        unsigned char *bmp = stbtt_GetGlyphBitmapSubpixel(
-            fi, scale, scale, shift_x, 0.0f, g, &gw, &gh, &gx0, &gy0);
-        if (bmp && gw > 0 && gh > 0) {
-            int dst_x = ipen_x + gx0;
-            int dst_y = pad + baseline + gy0;
-            for (int row = 0; row < gh; row++) {
-                int ty = dst_y + row;
-                if (ty < 0 || ty >= tex_h) continue;
-                for (int col = 0; col < gw; col++) {
-                    int tx = dst_x + col;
-                    if (tx < 0 || tx >= total_w) continue;
-                    unsigned char v = bmp[row * gw + col];
-                    unsigned char *dst = &alpha_buf[ty * total_w + tx];
-                    if (v > *dst) *dst = v;
-                }
-            }
-            stbtt_FreeBitmap(bmp, NULL);
-        }
+        runs[run_count].glyph = g;
+        runs[run_count].ipen_x = ipen_x;
+        runs[run_count].x0 = x0;
+        runs[run_count].y0 = y0;
+        runs[run_count].gw = x1 - x0;
+        runs[run_count].gh = y1 - y0;
+        runs[run_count].shift_x = shift_x;
+        run_count++;
 
+        float right_edge = (float)(ipen_x + x1);
+        if (right_edge > max_x) max_x = right_edge;
         pen_x += (float)adv * scale;
+        if (pen_x > max_x) max_x = pen_x;
         prev_glyph = g;
-        glyph_count++;
-        if ((int)pen_x >= total_w - pad) break;
+        if (pen_x >= 1900.0f) break;
     }
 
-    /* Convert alpha mask to RGBA8888 (white glyphs, optionally with crisp cinema outline+shadow) */
-    uint32_t *rgba = (uint32_t *)calloc((size_t)total_w * (size_t)tex_h, sizeof(uint32_t));
-    if (!rgba) {
-        free(alpha_buf);
-        return NULL;
+    int total_w = (int)ceilf(max_x) + pad + 2;
+    if (total_w <= pad * 2 + 2) return NULL;
+    if (total_w > 1900) total_w = 1900;
+
+    size_t pixels = (size_t)total_w * (size_t)tex_h;
+    if (!ensure_u8_buf(&te->alpha_buf, &te->alpha_cap, pixels)) return NULL;
+    memset(te->alpha_buf, 0, pixels);
+
+    /* Rasterize directly into reusable glyph_buf -> composite into alpha_buf (zero malloc per glyph) */
+    for (int i = 0; i < run_count; i++) {
+        const GlyphRun *gr = &runs[i];
+        if (gr->gw <= 0 || gr->gh <= 0) continue;
+        if (gr->ipen_x >= total_w - pad) break;
+
+        size_t gneed = (size_t)gr->gw * (size_t)gr->gh;
+        if (!ensure_u8_buf(&te->glyph_buf, &te->glyph_cap, gneed)) continue;
+        stbtt_MakeGlyphBitmapSubpixel(fi, te->glyph_buf, gr->gw, gr->gh, gr->gw,
+                                      scale, scale, gr->shift_x, 0.0f, gr->glyph);
+
+        int dst_x = gr->ipen_x + gr->x0;
+        int dst_y = pad + baseline + gr->y0;
+        for (int row = 0; row < gr->gh; row++) {
+            int ty = dst_y + row;
+            if (ty < 0 || ty >= tex_h) continue;
+            unsigned char *drow = te->alpha_buf + (size_t)ty * (size_t)total_w;
+            const unsigned char *srow = te->glyph_buf + (size_t)row * (size_t)gr->gw;
+            for (int col = 0; col < gr->gw; col++) {
+                int tx = dst_x + col;
+                if (tx < 0 || tx >= total_w) continue;
+                unsigned char v = srow[col];
+                if (v > drow[tx]) drow[tx] = v;
+            }
+        }
     }
+
+    if (!ensure_u32_buf(&te->rgba_buf, &te->rgba_cap, pixels)) return NULL;
+    uint32_t *rgba = te->rgba_buf;
+    memset(rgba, 0, pixels * sizeof(uint32_t));
 
     if (shadow) {
         int rad = (px_size >= 48) ? 3 : 2;
-        unsigned char *tmp_buf = (unsigned char *)calloc((size_t)total_w * (size_t)tex_h, 1);
-        if (!tmp_buf) {
-            free(rgba);
-            free(alpha_buf);
-            return NULL;
-        }
+        if (!ensure_u8_buf(&te->tmp_buf, &te->tmp_cap, pixels)) return NULL;
+        unsigned char *tmp_buf = te->tmp_buf;
         /* Separable 2-pass max-filter: horizontal alpha_buf -> tmp_buf */
         for (int y = 0; y < tex_h; y++) {
-            const unsigned char *src_row = alpha_buf + (size_t)y * (size_t)total_w;
+            const unsigned char *src_row = te->alpha_buf + (size_t)y * (size_t)total_w;
             unsigned char *dst_row = tmp_buf + (size_t)y * (size_t)total_w;
             for (int x = 0; x < total_w; x++) {
                 int x0 = x - rad;
@@ -298,38 +412,36 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
             if (y0 < 0) y0 = 0;
             int y1 = y + rad;
             if (y1 >= tex_h) y1 = tex_h - 1;
+            const unsigned char *fg_row = te->alpha_buf + (size_t)y * (size_t)total_w;
+            const unsigned char *drop_row = (y >= rad + 1)
+                ? (te->alpha_buf + (size_t)(y - (rad + 1)) * (size_t)total_w) : NULL;
+            uint32_t *out_row = rgba + (size_t)y * (size_t)total_w;
             for (int x = 0; x < total_w; x++) {
-                unsigned char fg = alpha_buf[(size_t)y * (size_t)total_w + (size_t)x];
+                unsigned char fg = fg_row[x];
                 unsigned char sh = 0;
                 for (int sy = y0; sy <= y1; sy++) {
                     unsigned char v = tmp_buf[(size_t)sy * (size_t)total_w + (size_t)x];
                     if (v > sh) sh = v;
                 }
-                if (y >= rad + 1) {
-                    unsigned char v = alpha_buf[(size_t)(y - (rad + 1)) * (size_t)total_w + (size_t)x];
-                    if (v > sh) sh = v;
-                }
+                if (drop_row && drop_row[x] > sh) sh = drop_row[x];
                 sh = (unsigned char)((sh * 230U) / 255U);
 
                 unsigned char out_a = fg > sh ? fg : sh;
                 if (out_a == 0) continue;
                 unsigned char rgb = (unsigned char)((fg * 255U) / out_a);
-                rgba[(size_t)y * (size_t)total_w + (size_t)x] = ((uint32_t)out_a << 24) |
-                                                                ((uint32_t)rgb << 16) |
-                                                                ((uint32_t)rgb << 8) |
-                                                                (uint32_t)rgb;
+                out_row[x] = ((uint32_t)out_a << 24) |
+                             ((uint32_t)rgb << 16) |
+                             ((uint32_t)rgb << 8) |
+                             (uint32_t)rgb;
             }
         }
-        free(tmp_buf);
     } else {
-        for (int i = 0; i < total_w * tex_h; i++) {
-            unsigned char a = alpha_buf[i];
-            if (a) {
-                rgba[i] = ((uint32_t)a << 24) | 0x00FFFFFFU;
-            }
+        const unsigned char *ab = te->alpha_buf;
+        for (size_t i = 0; i < pixels; i++) {
+            unsigned char a = ab[i];
+            if (a) rgba[i] = ((uint32_t)a << 24) | 0x00FFFFFFU;
         }
     }
-    free(alpha_buf);
 
     SDL_Texture *tex = SDL_CreateTexture(te->ren, SDL_PIXELFORMAT_ABGR8888,
                                          SDL_TEXTUREACCESS_STATIC, total_w, tex_h);
@@ -337,7 +449,6 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
         SDL_UpdateTexture(tex, NULL, rgba, total_w * (int)sizeof(uint32_t));
         SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     }
-    free(rgba);
     *out_w = total_w;
     *out_h = tex_h;
     *out_vtop = vtop;
@@ -346,94 +457,80 @@ static SDL_Texture *rasterize_line(TextEngine *te, const char *visual_utf8,
     return tex;
 }
 
-static void utf8_snap_truncated(char *buf, size_t buf_size) {
-    if (!buf || buf_size < 2) return;
-    size_t len = buf_size - 1;
-    size_t i = len;
-    while (i > 0 && ((unsigned char)buf[i - 1] & 0xC0) == 0x80) {
-        i--;
-    }
-    if (i == 0) {
-        buf[0] = '\0';
-        return;
-    }
-    unsigned char lead = (unsigned char)buf[i - 1];
-    size_t seq_len = len - (i - 1);
-    size_t expected = 1;
-    if ((lead & 0x80) == 0) expected = 1;
-    else if ((lead & 0xE0) == 0xC0) expected = 2;
-    else if ((lead & 0xF0) == 0xE0) expected = 3;
-    else if ((lead & 0xF8) == 0xF0) expected = 4;
-    else {
-        buf[i - 1] = '\0';
-        return;
-    }
-    if (seq_len < expected) {
-        buf[i - 1] = '\0';
-    }
-}
-
 static int text_draw_internal(TextEngine *te, const char *utf8, int x, int y_or_cy,
                               int px_size, TextWeight weight, SDL_Color color,
                               TextAlign align, int max_width, int shadow, int center_y) {
     if (!te || !utf8 || !*utf8) return 0;
 
-    char key[TEXT_KEY_MAX];
-    int klen = snprintf(key, sizeof(key), "%d|%d|%d|%s", px_size, (int)weight, shadow ? 1 : 0, utf8);
-    if (klen >= (int)sizeof(key)) {
-        utf8_snap_truncated(key, sizeof(key));
+    int sh = shadow ? 1 : 0;
+    int wt = (int)weight;
+    const char *key_str = utf8;
+    char trunc_buf[TEXT_KEY_MAX];
+    size_t ulen = strlen(utf8);
+    if (ulen >= TEXT_KEY_MAX) {
+        utf8_copy_trunc(trunc_buf, sizeof(trunc_buf), utf8, 0);
+        key_str = trunc_buf;
     }
-    uint64_t h = fnv1a_hash(key);
 
+    uint64_t h = text_key_hash(px_size, wt, sh, key_str);
     te->clock++;
-    int found = -1;
-    int empty_slot = -1;
-    int lru_slot = 0;
-    uint64_t lru_time = UINT64_MAX;
 
-    for (int i = 0; i < TEXT_CACHE_SLOTS; i++) {
-        TextCacheEntry *e = &te->cache[i];
-        if (e->in_use && e->hash == h && strcmp(e->key, key) == 0) {
-            found = i;
-            break;
-        }
-        if (!e->in_use && empty_slot < 0) empty_slot = i;
-        if (e->in_use && e->last_used < lru_time) {
-            lru_time = e->last_used;
-            lru_slot = i;
-        }
-    }
-
+    int found = hash_find(te, h, px_size, wt, sh, key_str);
     TextCacheEntry *entry = NULL;
+
     if (found >= 0) {
         entry = &te->cache[found];
     } else {
         char visual[640];
-        arabic_shape_line_utf8(utf8, visual, sizeof(visual));
+        arabic_shape_line_utf8(key_str, visual, sizeof(visual));
         if (!visual[0]) return 0;
 
-        int slot = (empty_slot >= 0) ? empty_slot : lru_slot;
-        entry = &te->cache[slot];
-        if (entry->tex) {
-            SDL_DestroyTexture(entry->tex);
-            entry->tex = NULL;
+        int slot = -1;
+        if (te->cache_count < TEXT_CACHE_SLOTS) {
+            for (int i = 0; i < TEXT_CACHE_SLOTS; i++) {
+                if (!te->cache[i].in_use) { slot = i; break; }
+            }
         }
+        if (slot < 0) {
+            uint64_t lru_time = UINT64_MAX;
+            slot = 0;
+            for (int i = 0; i < TEXT_CACHE_SLOTS; i++) {
+                if (te->cache[i].last_used < lru_time) {
+                    lru_time = te->cache[i].last_used;
+                    slot = i;
+                }
+            }
+            hash_remove_slot(te, slot);
+            if (te->cache[slot].tex) {
+                SDL_DestroyTexture(te->cache[slot].tex);
+                te->cache[slot].tex = NULL;
+            }
+            te->cache[slot].in_use = 0;
+            if (te->cache_count > 0) te->cache_count--;
+        }
+
+        entry = &te->cache[slot];
         int tw = 0, th = 0, vtop = 0, vmid = 0, lh = 0;
-        entry->tex = rasterize_line(te, visual, px_size, weight, shadow,
+        entry->tex = rasterize_line(te, visual, px_size, weight, sh,
                                     &tw, &th, &vtop, &vmid, &lh);
         if (!entry->tex) {
             entry->in_use = 0;
             return 0;
         }
-        snprintf(entry->key, sizeof(entry->key), "%s", key);
+        snprintf(entry->utf8, sizeof(entry->utf8), "%s", key_str);
+        entry->px_size = px_size;
+        entry->weight = wt;
+        entry->shadow = sh;
         entry->hash = h;
         entry->w = tw;
         entry->h = th;
         entry->visual_top = vtop;
         entry->visual_mid = vmid;
         entry->line_h = lh;
-        entry->is_rtl = arabic_contains(utf8);
+        entry->is_rtl = arabic_contains(key_str);
         entry->in_use = 1;
+        te->cache_count++;
+        hash_insert_slot(te, slot);
     }
     entry->last_used = te->clock;
 

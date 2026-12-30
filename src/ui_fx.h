@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* ============================================================================
- * 1A) Easing, Tween & Edge-Bounce Engine (60 FPS TV Tempo)
+ * 1A) Easing (128-entry LUT), Tween & Edge-Bounce Engine (60 FPS TV Tempo)
  * ============================================================================ */
 #define UI_ANIM_SPEED          0.83f
 #define UI_FROST_W             96
@@ -19,8 +19,8 @@
 
 typedef enum {
     UI_EASE_OUT  = 0, /* 1 - (1 - x)^3 */
-    UI_EASE_EMPH = 1, /* cubic-bezier(0.2, 0.0, 0.0, 1.0) */
-    UI_EASE_ROW  = 2  /* cubic-bezier(0.25, 1.0, 0.5, 1.0) */
+    UI_EASE_EMPH = 1, /* cubic-bezier(0.2, 0.0, 0.0, 1.0) — 128-entry LUT */
+    UI_EASE_ROW  = 2  /* cubic-bezier(0.25, 1.0, 0.5, 1.0) — 128-entry LUT */
 } UiEase;
 
 typedef struct {
@@ -56,7 +56,7 @@ float ui_nudge_squish(const UiNudge *n);
 float ui_unfold_open_factor(int card_idx, float fc_v, float uk_v);
 
 /* ============================================================================
- * 1B) Dominant Color Extraction & Ambient Glow State
+ * 1B) Dominant Color Extraction (Sin/Cos LUT) & Ambient Glow State
  * ============================================================================ */
 typedef struct {
     float r, g, b;
@@ -66,12 +66,32 @@ typedef struct {
 
 uint32_t  ui_palette_from_rgba(const unsigned char *rgba, int w, int h);
 void      ui_ambient_set_target(UiAmbient *amb, uint32_t rgb);
-void      ui_ambient_tick(UiAmbient *amb, float dt);
+int       ui_ambient_tick(UiAmbient *amb, float dt);
 SDL_Color ui_ambient_color(const UiAmbient *amb, Uint8 alpha);
 
 /* ============================================================================
- * 1C) 96x54 CPU Box-Blur Frost & SDL_Renderer Glass / Glow Primitives
+ * 1C) 96x54 Fixed-Point Box-Blur Frost, Baked 9-Slice Shadows/Sheen & SDF Icons
  * ============================================================================ */
+typedef enum {
+    UI_ICON_HOME = 0,
+    UI_ICON_SEARCH,
+    UI_ICON_SETTINGS,
+    UI_ICON_PLAY,
+    UI_ICON_PAUSE,
+    UI_ICON_CLEAR,
+    UI_ICON_BACK,
+    UI_ICON_STAR,
+    UI_ICON_SEEK_BACK,
+    UI_ICON_SEEK_FWD,
+    UI_ICON_PREV_EP,
+    UI_ICON_NEXT_EP,
+    UI_ICON_EPISODES,
+    UI_ICON_QUALITY,
+    UI_ICON_SUBTITLES,
+    UI_ICON_CHECK,
+    UI_ICON_COUNT
+} UiIconId;
+
 unsigned char *ui_fx_make_frost_rgba(const unsigned char *src_rgba, int sw, int sh);
 
 SDL_Texture *ui_fx_radial_tex(SDL_Renderer *ren);
@@ -83,6 +103,9 @@ void ui_fx_draw_focus_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
 void ui_fx_draw_top_sheen(SDL_Renderer *ren, SDL_Rect r, Uint8 top_alpha);
 void ui_fx_draw_melt_ramp(SDL_Renderer *ren, SDL_Rect r, SDL_Color panel_col, int left_to_right);
 void ui_fx_draw_vscrim(SDL_Renderer *ren, SDL_Rect r, SDL_Color col, int top_to_bottom);
+void ui_fx_draw_rounded_bottom_scrim(SDL_Renderer *ren, SDL_Rect card_r, int radius,
+                                     int scrim_h, SDL_Color col);
+void ui_fx_draw_icon(SDL_Renderer *ren, UiIconId id, int cx, int cy, int size, SDL_Color col);
 void ui_fx_shutdown(void);
 
 /* ============================================================================

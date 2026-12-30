@@ -25,6 +25,9 @@ TextEngine *text_engine_create_multi(SDL_Renderer *renderer,
 void text_engine_destroy(TextEngine *te);
 void text_engine_clear_cache(TextEngine *te);
 
+/* Free persistent rasterization scratch buffers (called on background/memory pressure). */
+void text_engine_release_scratch(TextEngine *te);
+
 /* Draw a single line of UTF-8 text (auto-shapes Arabic RTL) with explicit weight.
  * If max_width > 0, clips visually to max_width. Returns visual line height in pixels. */
 int text_draw_w(TextEngine *te, const char *utf8, int x, int y,

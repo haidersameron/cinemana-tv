@@ -1371,6 +1371,158 @@ static void test_v112_banner_keys_and_visible_range(void) {
     printf("  PASS: v1.1.2 Banner Keys, URL Normalization & Compact Row Visible Range (0..10)\n");
 }
 
+#include "../src/util.h"
+#include "../src/poster_cache.h"
+
+static void test_v120_console_mode_and_optimizations(void) {
+    /* 1. util.c FNV-1a, trim, cpu cores, and atomic file I/O round-trip */
+    assert(util_fnv1a_64("hello") != util_fnv1a_64("world"));
+    assert(util_fnv1a_64("abc") == util_fnv1a_64_bytes("abc", 3, 14695981039346656037ULL));
+    assert(util_cpu_cores() >= 1);
+    char tbuf[32] = "  \t cinemana \r\n ";
+    util_trim_ascii(tbuf);
+    assert(strcmp(tbuf, "cinemana") == 0);
+    const char *utmp = "/tmp/cinemana-v120-util-test.txt";
+    unlink(utmp);
+    assert(util_atomic_write_file(utmp, "v1.2.0-ok", 9, 0) == 1);
+    size_t rlen = 0;
+    char *rtxt = util_read_file_text(utmp, 1024, &rlen);
+    assert(rtxt != NULL && rlen == 9 && strcmp(rtxt, "v1.2.0-ok") == 0);
+    free(rtxt);
+    unlink(utmp);
+
+    /* 2. Async progress writer: generation bump, unchanged-second skip, sync flush & reload */
+    const char *ppath = "/tmp/cinemana-v120-async-prog.json";
+    unlink(ppath);
+    progress_init(ppath);
+    uint32_t g0 = progress_generation();
+    progress_save_meta("vid900", "Async Test", "https://img/a.jpg", "2026", 1, 120.2, 1000.0);
+    uint32_t g1 = progress_generation();
+    assert(g1 > g0);
+    /* Same integer second & metadata must skip redundant write/bump */
+    progress_save_meta("vid900", "Async Test", "https://img/a.jpg", "2026", 1, 120.8, 1000.0);
+    assert(progress_generation() == g1);
+    progress_flush_sync();
+    progress_init(ppath);
+    ProgressEntry pe;
+    assert(progress_get("vid900", &pe) == 1);
+    assert(pe.percent == 12);
+    progress_shutdown();
+    unlink(ppath);
+
+    /* 3. Pre-normalized fuzzy search & rolling 3-row bounded Damerau-Levenshtein */
+    const uint32_t cp_a[6] = { 'b', 'a', 't', 'm', 'a', 'n' };
+    const uint32_t cp_b[6] = { 'b', 'a', 't', 'a', 'm', 'n' }; /* adjacent swap m<->a: dist = 1 */
+    const uint32_t cp_c[10] = { 'v', 'e', 'r', 'y', 'l', 'o', 'n', 'g', 's', 't' };
+    assert(fuzzy_damerau_levenshtein(cp_a, 6, cp_b, 6) == 1);
+    assert(fuzzy_damerau_levenshtein_bounded(cp_a, 6, cp_b, 6, 2) == 1);
+    assert(fuzzy_damerau_levenshtein_bounded(cp_a, 6, cp_c, 10, 2) > 2);
+    FuzzyQuery fq;
+    fuzzy_prepare_query("باتمان", &fq);
+    assert(fq.norm_len > 0);
+    assert(fuzzy_match_score_prenorm(&fq, "فيلم باتمان الجديد") == fuzzy_match_score("باتمان", "فيلم باتمان الجديد"));
+    assert(fuzzy_match_score_prenorm(&fq, "باتمان") >= 1000);
+
+    /* 4. Subtitle String Arena + active-cue hash window cache */
+    SubtitleTrack st;
+    subs_init(&st);
+    const char *srt =
+        "1\n00:00:02,000 --> 00:00:05,000\nمرحباً بالعالم\n\n"
+        "2\n00:00:08,000 --> 00:00:11,000\nالسطر الثاني\n";
+    assert(subs_load_bytes(&st, (const unsigned char *)srt, strlen(srt)) == 2);
+    assert(st.arena != NULL);
+    uint64_t h_gap0 = subs_active_hash(&st, 0.5);
+    uint64_t h_cue1a = subs_active_hash(&st, 2.5);
+    uint64_t h_cue1b = subs_active_hash(&st, 4.5);
+    uint64_t h_gap1 = subs_active_hash(&st, 6.0);
+    uint64_t h_cue2 = subs_active_hash(&st, 9.0);
+    assert(h_gap0 == 0 && h_gap1 == 0);
+    assert(h_cue1a != 0 && h_cue1a == h_cue1b);
+    assert(h_cue2 != 0 && h_cue2 != h_cue1a);
+    subs_clear(&st);
+
+    /* 5. SeriesDetailState cached active-season episode index array */
+    SeriesDetailState sd;
+    memset(&sd, 0, sizeof(sd));
+    catalog_list_init(&sd.episodes);
+    for (int i = 0; i < 6; i++) {
+        CatalogItem ep;
+        memset(&ep, 0, sizeof(ep));
+        snprintf(ep.id, sizeof(ep.id), "ep%d", i);
+        ep.season_num = (i < 3) ? 1 : 2;
+        ep.episode_num = (i < 3) ? (3 - i) : (6 - i);
+        catalog_list_push_dedup(&sd.episodes, &ep);
+    }
+    series_detail_rebuild_seasons(&sd);
+    const int *cidx = NULL;
+    int cn = series_detail_get_cached_episodes(&sd, &cidx);
+    assert(cn == 3 && cidx != NULL);
+    assert(sd.episodes.items[cidx[0]].episode_num == 1);
+    assert(sd.episodes.items[cidx[2]].episode_num == 3);
+    sd.active_season_idx = 1;
+    cn = series_detail_get_cached_episodes(&sd, &cidx);
+    assert(cn == 3 && sd.episodes.items[cidx[0]].season_num == 2);
+    catalog_list_free(&sd.episodes);
+
+    /* 6. ui_fx 128-entry Bezier LUTs, ui_ambient_tick convergence, and unified icons/scrim */
+    assert(ui_ease_eval(UI_EASE_EMPH, 0.0f) == 0.0f);
+    assert(ui_ease_eval(UI_EASE_EMPH, 1.0f) == 1.0f);
+    assert(ui_ease_eval(UI_EASE_ROW, 0.5f) > 0.7f && ui_ease_eval(UI_EASE_ROW, 0.5f) < 0.99f);
+    UiAmbient amb = {0};
+    ui_ambient_set_target(&amb, 0xFF4B33u);
+    assert(ui_ambient_tick(&amb, 0.016f) == 0); /* already at initial target */
+    ui_ambient_set_target(&amb, 0x2080FFu);
+    assert(ui_ambient_tick(&amb, 0.016f) == 1); /* moving toward new target */
+    for (int k = 0; k < 200; k++) ui_ambient_tick(&amb, 0.05f);
+    assert(ui_ambient_tick(&amb, 0.05f) == 0); /* settled */
+    ui_fx_draw_rounded_bottom_scrim(NULL, (SDL_Rect){ 0, 0, 240, 360 }, 16, 120, (SDL_Color){ 12, 13, 18, 232 });
+    ui_fx_draw_icon(NULL, UI_ICON_STAR, 100, 100, 24, (SDL_Color){ 255, 255, 255, 255 });
+
+    /* 7. Fixed-point 16.16 poster downscale + baked AA rounded corners + .cimg disk cache round-trip */
+    unsigned char *src = (unsigned char *)malloc(480u * 720u * 4u);
+    assert(src != NULL);
+    for (size_t i = 0; i < 480u * 720u; i++) {
+        src[i * 4 + 0] = 60;
+        src[i * 4 + 1] = 140;
+        src[i * 4 + 2] = 220;
+        src[i * 4 + 3] = 255;
+    }
+    unsigned char *thumb = poster_downscale_rgba_fp(src, 480, 720, POSTER_W, POSTER_H);
+    free(src);
+    assert(thumb != NULL);
+    assert(thumb[(180 * POSTER_W + 120) * 4 + 0] == 60);
+    assert(thumb[(180 * POSTER_W + 120) * 4 + 1] == 140);
+    assert(thumb[(180 * POSTER_W + 120) * 4 + 2] == 220);
+    assert(thumb[(180 * POSTER_W + 120) * 4 + 3] == 255);
+
+    unsigned char *frost = ui_fx_make_frost_rgba(thumb, POSTER_W, POSTER_H);
+    assert(frost != NULL);
+    poster_bake_rounded_alpha(thumb, POSTER_W, POSTER_H, POSTER_CORNER_RAD);
+    /* Outer corner pixel (0,0) must be fully transparent; center must remain opaque */
+    assert(thumb[3] == 0);
+    assert(thumb[((POSTER_H - 1) * POSTER_W + (POSTER_W - 1)) * 4 + 3] == 0);
+    assert(thumb[(180 * POSTER_W + 120) * 4 + 3] == 255);
+
+    const char *cpath = "/tmp/cinemana-v120-test.cimg";
+    unlink(cpath);
+    assert(poster_cimg_write_file(cpath, thumb, POSTER_W, POSTER_H, frost, 0x3C8CDCu) == 1);
+    unsigned char *rthumb = NULL, *rfrost = NULL;
+    int rw = 0, rh = 0;
+    uint32_t racc = 0;
+    assert(poster_cimg_read_file(cpath, &rthumb, &rw, &rh, &rfrost, &racc) == 1);
+    assert(rw == POSTER_W && rh == POSTER_H && racc == 0x3C8CDCu);
+    assert(rthumb != NULL && rfrost != NULL);
+    assert(memcmp(thumb, rthumb, (size_t)POSTER_W * (size_t)POSTER_H * 4u) == 0);
+    assert(memcmp(frost, rfrost, (size_t)UI_FROST_W * (size_t)UI_FROST_H * 4u) == 0);
+    free(thumb);
+    free(frost);
+    free(rthumb);
+    free(rfrost);
+    unlink(cpath);
+
+    printf("  PASS: v1.2.0 Console Mode (util, async progress, prenorm fuzzy, sub arena+hash, Bezier LUT, FP16.16 downscale, baked corners, .cimg)\n");
+}
+
 int main(void) {
     printf("Running native C unit tests (ASan + UBSan)...\n");
     test_arabic_shaping();
@@ -1394,6 +1546,7 @@ int main(void) {
     test_origin_ui_fx_and_unfold();
     test_v110_liquid_glass_and_pipeline();
     test_v112_banner_keys_and_visible_range();
+    test_v120_console_mode_and_optimizations();
     printf("All native C unit tests passed cleanly.\n");
     return 0;
 }

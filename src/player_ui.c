@@ -1,5 +1,7 @@
 #include "player_ui.h"
+#include "arabic.h"
 #include "ui_fx.h"
+#include "util.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -45,12 +47,6 @@ static SDL_Color pui_accent_color(const PlayerUiModel *m) {
 #define PANEL_ROW_GAP   12
 #define PANEL_SEC_H     48
 
-static float clampf_01(float v) {
-    if (v < 0.0f) return 0.0f;
-    if (v > 1.0f) return 1.0f;
-    return v;
-}
-
 static void format_mmss(double sec, char *out, size_t cap) {
     if (sec < 0.0) sec = 0.0;
     int s = (int)sec;
@@ -61,41 +57,9 @@ static void format_mmss(double sec, char *out, size_t cap) {
     else snprintf(out, cap, "%02d:%02d", m, r);
 }
 
-static int pt_in(int x, int y, SDL_Rect r) {
-    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
-}
-
-static SDL_Rect scale_rect_center(SDL_Rect r, float scale) {
-    int nw = (int)roundf((float)r.w * scale);
-    int nh = (int)roundf((float)r.h * scale);
-    SDL_Rect out = {
-        r.x - (nw - r.w) / 2,
-        r.y - (nh - r.h) / 2,
-        nw,
-        nh
-    };
-    return out;
-}
-
 /* ============================================================================
- * Anti-Aliased SDF Texture Cache (Zero SDL_RenderDrawLine / SDL_RenderDrawPoint)
+ * Anti-Aliased Circle Cache (9-slice Rounded Rects & Circles)
  * ============================================================================ */
-typedef enum {
-    PUI_ICON_BACK = 0,
-    PUI_ICON_PLAY,
-    PUI_ICON_PAUSE,
-    PUI_ICON_SEEK_BACK,
-    PUI_ICON_SEEK_FWD,
-    PUI_ICON_PREV_EP,
-    PUI_ICON_NEXT_EP,
-    PUI_ICON_EPISODES,
-    PUI_ICON_QUALITY,
-    PUI_ICON_SUBTITLES,
-    PUI_ICON_SETTINGS,
-    PUI_ICON_CHECK,
-    PUI_ICON_COUNT
-} PuiIconId;
-
 #define CIRCLE_CACHE_MAX 128
 
 typedef struct {
@@ -111,20 +75,11 @@ static struct {
     CircleTexEntry circles[CIRCLE_CACHE_MAX];
     int circle_count;
     uint64_t circle_clock;
-    SDL_Texture *scrim_top;
-    SDL_Texture *scrim_bot;
-    SDL_Texture *icons[PUI_ICON_COUNT];
-    int icon_size;
 } g_gfx = {0};
 
 void pui_gfx_shutdown(void) {
     for (int i = 0; i < g_gfx.circle_count; i++) {
         if (g_gfx.circles[i].tex) SDL_DestroyTexture(g_gfx.circles[i].tex);
-    }
-    if (g_gfx.scrim_top) SDL_DestroyTexture(g_gfx.scrim_top);
-    if (g_gfx.scrim_bot) SDL_DestroyTexture(g_gfx.scrim_bot);
-    for (int i = 0; i < PUI_ICON_COUNT; i++) {
-        if (g_gfx.icons[i]) SDL_DestroyTexture(g_gfx.icons[i]);
     }
     memset(&g_gfx, 0, sizeof(g_gfx));
 }
@@ -133,7 +88,6 @@ static void gfx_ensure_renderer(SDL_Renderer *ren) {
     if (g_gfx.ren != ren) {
         pui_gfx_shutdown();
         g_gfx.ren = ren;
-        g_gfx.icon_size = 96;
     }
 }
 
@@ -191,11 +145,11 @@ static const CircleTexEntry *get_circle_tex(SDL_Renderer *ren, int radius, int t
             float cov;
             if (thickness == 0) {
                 float sd = dist - (float)radius;
-                cov = clampf_01(0.5f - sd);
+                cov = util_clampf01(0.5f - sd);
             } else {
                 float r_mid = (float)radius - (float)thickness * 0.5f;
                 float sd = fabsf(dist - r_mid) - (float)thickness * 0.5f;
-                cov = clampf_01(0.5f - sd);
+                cov = util_clampf01(0.5f - sd);
             }
             if (cov > 0.002f) {
                 uint8_t a = (uint8_t)roundf(cov * 255.0f);
@@ -254,20 +208,13 @@ void ui_fill_rounded_rect(SDL_Renderer *ren, SDL_Rect r, int rad, SDL_Color col)
     int inner_w = r.w - rad * 2;
     int inner_h = r.h - rad * 2;
 
-    SDL_Rect s_tl = { 0, 0, c, c };
-    SDL_Rect d_tl = { r.x - 1, r.y - 1, c, c };
+    SDL_Rect s_tl = { 0, 0, c, c }, d_tl = { r.x - 1, r.y - 1, c, c };
+    SDL_Rect s_tr = { c, 0, c, c }, d_tr = { r.x + r.w - rad, r.y - 1, c, c };
+    SDL_Rect s_bl = { 0, c, c, c }, d_bl = { r.x - 1, r.y + r.h - rad, c, c };
+    SDL_Rect s_br = { c, c, c, c }, d_br = { r.x + r.w - rad, r.y + r.h - rad, c, c };
     SDL_RenderCopy(ren, e->tex, &s_tl, &d_tl);
-
-    SDL_Rect s_tr = { c, 0, c, c };
-    SDL_Rect d_tr = { r.x + r.w - rad, r.y - 1, c, c };
     SDL_RenderCopy(ren, e->tex, &s_tr, &d_tr);
-
-    SDL_Rect s_bl = { 0, c, c, c };
-    SDL_Rect d_bl = { r.x - 1, r.y + r.h - rad, c, c };
     SDL_RenderCopy(ren, e->tex, &s_bl, &d_bl);
-
-    SDL_Rect s_br = { c, c, c, c };
-    SDL_Rect d_br = { r.x + r.w - rad, r.y + r.h - rad, c, c };
     SDL_RenderCopy(ren, e->tex, &s_br, &d_br);
 
     SDL_SetRenderDrawColor(ren, col.r, col.g, col.b, col.a);
@@ -301,20 +248,13 @@ void ui_stroke_rounded_rect(SDL_Renderer *ren, SDL_Rect r, int rad, int thicknes
     int inner_w = r.w - rad * 2;
     int inner_h = r.h - rad * 2;
 
-    SDL_Rect s_tl = { 0, 0, c, c };
-    SDL_Rect d_tl = { r.x - 1, r.y - 1, c, c };
+    SDL_Rect s_tl = { 0, 0, c, c }, d_tl = { r.x - 1, r.y - 1, c, c };
+    SDL_Rect s_tr = { c, 0, c, c }, d_tr = { r.x + r.w - rad, r.y - 1, c, c };
+    SDL_Rect s_bl = { 0, c, c, c }, d_bl = { r.x - 1, r.y + r.h - rad, c, c };
+    SDL_Rect s_br = { c, c, c, c }, d_br = { r.x + r.w - rad, r.y + r.h - rad, c, c };
     SDL_RenderCopy(ren, e->tex, &s_tl, &d_tl);
-
-    SDL_Rect s_tr = { c, 0, c, c };
-    SDL_Rect d_tr = { r.x + r.w - rad, r.y - 1, c, c };
     SDL_RenderCopy(ren, e->tex, &s_tr, &d_tr);
-
-    SDL_Rect s_bl = { 0, c, c, c };
-    SDL_Rect d_bl = { r.x - 1, r.y + r.h - rad, c, c };
     SDL_RenderCopy(ren, e->tex, &s_bl, &d_bl);
-
-    SDL_Rect s_br = { c, c, c, c };
-    SDL_Rect d_br = { r.x + r.w - rad, r.y + r.h - rad, c, c };
     SDL_RenderCopy(ren, e->tex, &s_br, &d_br);
 
     SDL_SetRenderDrawColor(ren, col.r, col.g, col.b, col.a);
@@ -332,235 +272,26 @@ void ui_stroke_rounded_rect(SDL_Renderer *ren, SDL_Rect r, int rad, int thicknes
     }
 }
 
-/* Smooth Alpha Gradient Scrim Textures (1x256, 85% black -> transparent) */
-static void ensure_scrim_textures(SDL_Renderer *ren) {
-    gfx_ensure_renderer(ren);
-    if (g_gfx.scrim_top && g_gfx.scrim_bot) return;
-
-    uint32_t top_px[256];
-    uint32_t bot_px[256];
-    for (int i = 0; i < 256; i++) {
-        float t_top = 1.0f - (float)i / 255.0f;
-        float a_top = 217.0f * (t_top * t_top * (1.35f - 0.35f * t_top));
-        if (a_top > 217.0f) a_top = 217.0f;
-        top_px[i] = ((uint32_t)(uint8_t)roundf(a_top) << 24);
-
-        float t_bot = (float)i / 255.0f;
-        float a_bot = 217.0f * (t_bot * t_bot * (1.35f - 0.35f * t_bot));
-        if (a_bot > 217.0f) a_bot = 217.0f;
-        bot_px[i] = ((uint32_t)(uint8_t)roundf(a_bot) << 24);
-    }
-    if (!g_gfx.scrim_top) g_gfx.scrim_top = make_rgba_tex(ren, top_px, 1, 256);
-    if (!g_gfx.scrim_bot) g_gfx.scrim_bot = make_rgba_tex(ren, bot_px, 1, 256);
-}
-
-static void draw_scrim_top(SDL_Renderer *ren, int height) {
-    ensure_scrim_textures(ren);
-    if (!g_gfx.scrim_top) return;
-    SDL_Rect dst = { 0, 0, 1920, height };
-    SDL_RenderCopy(ren, g_gfx.scrim_top, NULL, &dst);
-}
-
-static void draw_scrim_bottom(SDL_Renderer *ren, int height) {
-    ensure_scrim_textures(ren);
-    if (!g_gfx.scrim_bot) return;
-    SDL_Rect dst = { 0, 1080 - height, 1920, height };
-    SDL_RenderCopy(ren, g_gfx.scrim_bot, NULL, &dst);
-}
-
-/* ============================================================================
- * High-Res Anti-Aliased SDF Vector Icons (96x96 cached & tinted)
- * ============================================================================ */
-static float sd_segment(float px, float py, float ax, float ay, float bx, float by) {
-    float pax = px - ax, pay = py - ay;
-    float bax = bx - ax, bay = by - ay;
-    float denom = bax * bax + bay * bay;
-    float h = (denom > 1e-6f) ? clampf_01((pax * bax + pay * bay) / denom) : 0.0f;
-    float dx = pax - bax * h;
-    float dy = pay - bay * h;
-    return sqrtf(dx * dx + dy * dy);
-}
-
-static float sd_box(float px, float py, float bx, float by, float r) {
-    float qx = fabsf(px) - bx + r;
-    float qy = fabsf(py) - by + r;
-    float ox = qx > 0.0f ? qx : 0.0f;
-    float oy = qy > 0.0f ? qy : 0.0f;
-    float inside = (qx > qy ? qx : qy);
-    if (inside > 0.0f) inside = 0.0f;
-    return sqrtf(ox * ox + oy * oy) + inside - r;
-}
-
-static float sd_triangle_filled(float px, float py,
-                                float x0, float y0, float x1, float y1, float x2, float y2) {
-    float d0 = sd_segment(px, py, x0, y0, x1, y1);
-    float d1 = sd_segment(px, py, x1, y1, x2, y2);
-    float d2 = sd_segment(px, py, x2, y2, x0, y0);
-    float d = d0 < d1 ? d0 : d1;
-    if (d2 < d) d = d2;
-
-    float c0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
-    float c1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
-    float c2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2);
-    int inside = ((c0 >= 0.0f && c1 >= 0.0f && c2 >= 0.0f) ||
-                  (c0 <= 0.0f && c1 <= 0.0f && c2 <= 0.0f));
-    return inside ? -d : d;
-}
-
-static float eval_icon_sdf(PuiIconId id, float x, float y) {
-    const float sw = 0.085f;
-    switch (id) {
-        case PUI_ICON_BACK: {
-            float d1 = sd_segment(x, y, -0.52f, 0.0f, 0.54f, 0.0f) - sw;
-            float d2 = sd_segment(x, y, -0.52f, 0.0f, -0.02f, -0.46f) - sw;
-            float d3 = sd_segment(x, y, -0.52f, 0.0f, -0.02f, 0.46f) - sw;
-            float d = d1 < d2 ? d1 : d2;
-            return d < d3 ? d : d3;
-        }
-        case PUI_ICON_PLAY:
-            return sd_triangle_filled(x, y, -0.34f, -0.56f, 0.58f, 0.0f, -0.34f, 0.56f) - 0.06f;
-        case PUI_ICON_PAUSE: {
-            float d1 = sd_box(x + 0.28f, y, 0.14f, 0.54f, 0.07f);
-            float d2 = sd_box(x - 0.28f, y, 0.14f, 0.54f, 0.07f);
-            return d1 < d2 ? d1 : d2;
-        }
-        case PUI_ICON_SEEK_BACK: {
-            float a1 = sd_segment(x, y, -0.56f, 0.0f, -0.10f, -0.42f) - sw;
-            float a2 = sd_segment(x, y, -0.56f, 0.0f, -0.10f, 0.42f) - sw;
-            float b1 = sd_segment(x, y, 0.04f, 0.0f, 0.50f, -0.42f) - sw;
-            float b2 = sd_segment(x, y, 0.04f, 0.0f, 0.50f, 0.42f) - sw;
-            float da = a1 < a2 ? a1 : a2;
-            float db = b1 < b2 ? b1 : b2;
-            return da < db ? da : db;
-        }
-        case PUI_ICON_SEEK_FWD: {
-            float a1 = sd_segment(x, y, 0.56f, 0.0f, 0.10f, -0.42f) - sw;
-            float a2 = sd_segment(x, y, 0.56f, 0.0f, 0.10f, 0.42f) - sw;
-            float b1 = sd_segment(x, y, -0.04f, 0.0f, -0.50f, -0.42f) - sw;
-            float b2 = sd_segment(x, y, -0.04f, 0.0f, -0.50f, 0.42f) - sw;
-            float da = a1 < a2 ? a1 : a2;
-            float db = b1 < b2 ? b1 : b2;
-            return da < db ? da : db;
-        }
-        case PUI_ICON_PREV_EP: {
-            float bar = sd_box(x + 0.42f, y, 0.09f, 0.46f, 0.04f);
-            float tri = sd_triangle_filled(x, y, -0.22f, 0.0f, 0.46f, -0.44f, 0.46f, 0.44f) - 0.04f;
-            return bar < tri ? bar : tri;
-        }
-        case PUI_ICON_NEXT_EP: {
-            float bar = sd_box(x - 0.42f, y, 0.09f, 0.46f, 0.04f);
-            float tri = sd_triangle_filled(x, y, 0.22f, 0.0f, -0.46f, -0.44f, -0.46f, 0.44f) - 0.04f;
-            return bar < tri ? bar : tri;
-        }
-        case PUI_ICON_EPISODES: {
-            float d = 10.0f;
-            const float ys[3] = { -0.38f, 0.0f, 0.38f };
-            for (int i = 0; i < 3; i++) {
-                float dot = sqrtf((x - 0.48f) * (x - 0.48f) + (y - ys[i]) * (y - ys[i])) - 0.10f;
-                float seg = sd_segment(x, y, -0.56f, ys[i], 0.22f, ys[i]) - 0.075f;
-                if (dot < d) d = dot;
-                if (seg < d) d = seg;
-            }
-            return d;
-        }
-        case PUI_ICON_QUALITY: {
-            float l1 = sd_segment(x, y, -0.62f, -0.40f, 0.62f, -0.40f) - 0.065f;
-            float l2 = sd_segment(x, y, -0.62f, 0.00f, 0.62f, 0.00f) - 0.065f;
-            float l3 = sd_segment(x, y, -0.62f, 0.40f, 0.62f, 0.40f) - 0.065f;
-            float k1 = sqrtf((x - 0.22f) * (x - 0.22f) + (y + 0.40f) * (y + 0.40f)) - 0.15f;
-            float k2 = sqrtf((x + 0.26f) * (x + 0.26f) + (y - 0.00f) * (y - 0.00f)) - 0.15f;
-            float k3 = sqrtf((x - 0.08f) * (x - 0.08f) + (y - 0.40f) * (y - 0.40f)) - 0.15f;
-            float d = l1 < l2 ? l1 : l2;
-            if (l3 < d) d = l3;
-            if (k1 < d) d = k1;
-            if (k2 < d) d = k2;
-            if (k3 < d) d = k3;
-            return d;
-        }
-        case PUI_ICON_SUBTITLES: {
-            float frame = fabsf(sd_box(x, y, 0.68f, 0.50f, 0.14f)) - 0.065f;
-            float l1 = sd_segment(x, y, -0.42f, 0.04f, 0.10f, 0.04f) - 0.065f;
-            float l2 = sd_segment(x, y, 0.28f, 0.04f, 0.42f, 0.04f) - 0.065f;
-            float l3 = sd_segment(x, y, -0.42f, 0.26f, 0.42f, 0.26f) - 0.065f;
-            float d = frame < l1 ? frame : l1;
-            if (l2 < d) d = l2;
-            if (l3 < d) d = l3;
-            return d;
-        }
-        case PUI_ICON_SETTINGS: {
-            float r = sqrtf(x * x + y * y);
-            float d = fabsf(r - 0.36f) - 0.12f;
-            for (int i = 0; i < 8; i++) {
-                float ang = (float)i * 0.78539816f;
-                float tx = cosf(ang) * 0.56f;
-                float ty = sinf(ang) * 0.56f;
-                float td = sqrtf((x - tx) * (x - tx) + (y - ty) * (y - ty)) - 0.11f;
-                if (td < d) d = td;
-            }
-            return d;
-        }
-        case PUI_ICON_CHECK: {
-            float d1 = sd_segment(x, y, -0.52f, 0.04f, -0.14f, 0.42f) - 0.10f;
-            float d2 = sd_segment(x, y, -0.14f, 0.42f, 0.56f, -0.36f) - 0.10f;
-            return d1 < d2 ? d1 : d2;
-        }
-        default:
-            return 1.0f;
-    }
-}
-
-static SDL_Texture *get_icon_tex(SDL_Renderer *ren, PuiIconId id) {
-    if (id < 0 || id >= PUI_ICON_COUNT) return NULL;
-    gfx_ensure_renderer(ren);
-    if (g_gfx.icons[id]) return g_gfx.icons[id];
-
-    int sz = g_gfx.icon_size;
-    float half = (float)sz * 0.5f;
-    uint32_t *px = (uint32_t *)calloc((size_t)sz * (size_t)sz, sizeof(uint32_t));
-    if (!px) return NULL;
-
-    for (int y = 0; y < sz; y++) {
-        float ny = (((float)y + 0.5f) - half) / half;
-        for (int x = 0; x < sz; x++) {
-            float nx = (((float)x + 0.5f) - half) / half;
-            float sd_px = eval_icon_sdf(id, nx, ny) * half;
-            float cov = clampf_01(0.5f - sd_px);
-            if (cov > 0.002f) {
-                uint8_t a = (uint8_t)roundf(cov * 255.0f);
-                px[y * sz + x] = ((uint32_t)a << 24) | 0x00FFFFFFU;
-            }
-        }
-    }
-
-    g_gfx.icons[id] = make_rgba_tex(ren, px, sz, sz);
-    free(px);
-    return g_gfx.icons[id];
-}
-
-static void draw_icon(SDL_Renderer *ren, PuiIconId id, int cx, int cy, int draw_sz, SDL_Color col) {
-    SDL_Texture *tex = get_icon_tex(ren, id);
-    if (!tex) return;
-    SDL_SetTextureColorMod(tex, col.r, col.g, col.b);
-    SDL_SetTextureAlphaMod(tex, col.a);
-    SDL_Rect dst = { cx - draw_sz / 2, cy - draw_sz / 2, draw_sz, draw_sz };
-    SDL_RenderCopy(ren, tex, NULL, &dst);
-}
-
 static void draw_buffering_spinner(SDL_Renderer *ren, int cx, int cy, int64_t now_ms, SDL_Color accent) {
+    static const float kDotCos[10] = {
+         1.000000f,  0.809017f,  0.309017f, -0.309017f, -0.809017f,
+        -1.000000f, -0.809017f, -0.309017f,  0.309017f,  0.809017f
+    };
+    static const float kDotSin[10] = {
+         0.000000f,  0.587785f,  0.951057f,  0.951057f,  0.587785f,
+         0.000000f, -0.587785f, -0.951057f, -0.951057f, -0.587785f
+    };
     const int dots = 10;
-    const int orbit_r = 34;
+    const float orbit_r = 34.0f;
     int phase = (int)((now_ms / 85) % dots);
     for (int i = 0; i < dots; i++) {
-        double ang = (double)i * (6.2831853 / (double)dots);
-        int dx = cx + (int)round(cos(ang) * orbit_r);
-        int dy = cy + (int)round(sin(ang) * orbit_r);
+        int dx = cx + (int)roundf(kDotCos[i] * orbit_r);
+        int dy = cy + (int)roundf(kDotSin[i] * orbit_r);
         int dist = (i - phase + dots) % dots;
         int alpha = 255 - dist * 24;
         if (alpha < 40) alpha = 40;
         int rad = (dist == 0) ? 7 : 5;
-        SDL_Color c = (dist == 0)
-            ? accent
-            : (SDL_Color){ 245, 247, 252, (Uint8)alpha };
+        SDL_Color c = (dist == 0) ? accent : (SDL_Color){ 245, 247, 252, (Uint8)alpha };
         draw_aa_circle_fill(ren, dx, dy, rad, c);
     }
 }
@@ -568,48 +299,6 @@ static void draw_buffering_spinner(SDL_Renderer *ren, int cx, int cy, int64_t no
 /* ============================================================================
  * Duplicate Subtitle Track Disambiguation ("Arabic 1", "Arabic 2" / "العربية 1")
  * ============================================================================ */
-static void copy_utf8_trunc(char *dst, size_t cap, const char *src, size_t max_bytes) {
-    if (!dst || cap == 0) return;
-    dst[0] = '\0';
-    if (!src || !src[0]) return;
-    size_t limit = cap - 1;
-    if (max_bytes > 0 && max_bytes < limit) limit = max_bytes;
-    size_t pos = 0;
-    const unsigned char *p = (const unsigned char *)src;
-    while (*p && pos < limit) {
-        unsigned char c = *p;
-        size_t seq = 1;
-        if ((c & 0x80) == 0) {
-            seq = 1;
-        } else if ((c & 0xE0) == 0xC0 && c >= 0xC2) {
-            seq = 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            seq = 3;
-        } else if ((c & 0xF8) == 0xF0 && c <= 0xF4) {
-            seq = 4;
-        } else {
-            p++;
-            continue;
-        }
-        int valid = 1;
-        for (size_t k = 1; k < seq; k++) {
-            if (p[k] == '\0' || (p[k] & 0xC0) != 0x80) {
-                valid = 0;
-                break;
-            }
-        }
-        if (!valid) {
-            p++;
-            continue;
-        }
-        if (pos + seq > limit) break;
-        memcpy(dst + pos, p, seq);
-        pos += seq;
-        p += seq;
-    }
-    dst[pos] = '\0';
-}
-
 static void normalize_label_key(const char *src, char *out, size_t cap) {
     size_t n = 0;
     if (!src) src = "";
@@ -652,10 +341,10 @@ void pui_format_sub_labels(const char *const *raw_labels, int count, char out[][
                 if (strcmp(keys[i], keys[j]) == 0) ord++;
             }
             char base[52];
-            copy_utf8_trunc(base, sizeof(base), lbl, 50);
+            utf8_copy_trunc(base, sizeof(base), lbl, 50);
             snprintf(out[i], 64, "%s %d", base, ord);
         } else {
-            copy_utf8_trunc(out[i], 64, lbl, 0);
+            utf8_copy_trunc(out[i], 64, lbl, 0);
         }
     }
 }
@@ -772,37 +461,86 @@ typedef struct {
 
 #define PANEL_MAX_ENTRIES (PUI_MAX_DRAWER_EPISODES + 24)
 static PanelEntry g_panel_entries[PANEL_MAX_ENTRIES];
+static int g_panel_entry_count = 0;
+static int g_panel_total_h = 0;
+static uint64_t g_panel_cache_sig = 0;
+static int g_panel_cache_valid = 0;
 
-static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int max_e, int *out_total_h) {
-    int n = 0;
-    int y = 8;
+static uint64_t compute_panel_sig(const PlayerUiModel *m) {
+    if (!m || m->popup == PUI_POPUP_NONE) return 0;
+    uint64_t h = UTIL_FNV1A_64_OFFSET;
+    int32_t header[14] = {
+        (int32_t)m->popup,
+        m->quality_count, m->cur_quality_idx,
+        m->sub_enabled, m->sub_track_count, m->cur_sub_track_idx,
+        m->sub_size_level, (int32_t)llround(m->sub_offset_sec * 10.0),
+        m->drawer_season_num, m->drawer_season_idx, m->drawer_season_count,
+        m->ep_count, m->cur_ep_idx,
+        (int32_t)llround(m->play_rate * 100.0)
+    };
+    h = util_fnv1a_64_bytes(header, sizeof(header), h);
+    int32_t flags[4] = { m->seek_step_sec, m->auto_play_next_episode, m->video_scale_mode, m->show_dev_hud };
+    h = util_fnv1a_64_bytes(flags, sizeof(flags), h);
+
+    if (m->popup == PUI_POPUP_QUALITY) {
+        int qc = m->quality_count < PUI_MAX_QUALITIES ? m->quality_count : PUI_MAX_QUALITIES;
+        for (int i = 0; i < qc; i++) {
+            const char *s = m->quality_labels[i] ? m->quality_labels[i] : "";
+            h = util_fnv1a_64_bytes(s, strlen(s) + 1, h);
+        }
+    } else if (m->popup == PUI_POPUP_SUBTITLES) {
+        int tc = m->sub_track_count < PUI_MAX_SUB_TRACKS ? m->sub_track_count : PUI_MAX_SUB_TRACKS;
+        for (int i = 0; i < tc; i++) {
+            const char *s = m->sub_track_labels[i] ? m->sub_track_labels[i] : "";
+            h = util_fnv1a_64_bytes(s, strlen(s) + 1, h);
+        }
+    } else if (m->popup == PUI_POPUP_EPISODES) {
+        int ec = m->ep_count < PUI_MAX_DRAWER_EPISODES ? m->ep_count : PUI_MAX_DRAWER_EPISODES;
+        if (m->ep_nums && ec > 0) h = util_fnv1a_64_bytes(m->ep_nums, (size_t)ec * sizeof(int), h);
+        if (m->ep_progress && ec > 0) h = util_fnv1a_64_bytes(m->ep_progress, (size_t)ec * sizeof(int), h);
+        if (m->ep_labels) {
+            for (int i = 0; i < ec; i++) {
+                const char *s = m->ep_labels[i] ? m->ep_labels[i] : "";
+                h = util_fnv1a_64_bytes(s, strlen(s) + 1, h);
+            }
+        }
+    }
+    return h ? h : 1;
+}
+
+static int get_panel_entries_cached(const PlayerUiModel *m, int *out_total_h) {
     if (!m || m->popup == PUI_POPUP_NONE) {
         if (out_total_h) *out_total_h = 0;
         return 0;
     }
+    uint64_t sig = compute_panel_sig(m);
+    if (g_panel_cache_valid && g_panel_cache_sig == sig) {
+        if (out_total_h) *out_total_h = g_panel_total_h;
+        return g_panel_entry_count;
+    }
+
+    PanelEntry *entries = g_panel_entries;
+    const int max_e = PANEL_MAX_ENTRIES;
+    int n = 0;
+    int y = 8;
 
     if (m->popup == PUI_POPUP_QUALITY) {
         for (int i = 0; i < m->quality_count && n < max_e; i++) {
             PanelEntry *e = &entries[n++];
             memset(e, 0, sizeof(*e));
-            e->is_header = 0;
             e->item_idx = i;
             e->y = y;
             e->h = PANEL_ROW_H;
-            copy_utf8_trunc(e->label, sizeof(e->label),
+            utf8_copy_trunc(e->label, sizeof(e->label),
                             m->quality_labels[i] ? m->quality_labels[i] : "", 80);
             e->checked = (i == m->cur_quality_idx);
             y += PANEL_ROW_H + PANEL_ROW_GAP;
         }
     } else if (m->popup == PUI_POPUP_SUBTITLES) {
-        /* Section 1: Language */
         if (n < max_e) {
             PanelEntry *h = &entries[n++];
             memset(h, 0, sizeof(*h));
-            h->is_header = 1;
-            h->item_idx = -1;
-            h->y = y;
-            h->h = PANEL_SEC_H;
+            h->is_header = 1; h->item_idx = -1; h->y = y; h->h = PANEL_SEC_H;
             snprintf(h->label, sizeof(h->label), "اللغة");
             y += PANEL_SEC_H;
         }
@@ -810,10 +548,7 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         if (n < max_e) {
             PanelEntry *off = &entries[n++];
             memset(off, 0, sizeof(*off));
-            off->is_header = 0;
-            off->item_idx = sel_idx++;
-            off->y = y;
-            off->h = PANEL_ROW_H;
+            off->item_idx = sel_idx++; off->y = y; off->h = PANEL_ROW_H;
             snprintf(off->label, sizeof(off->label), "إيقاف الترجمة");
             off->checked = !m->sub_enabled;
             y += PANEL_ROW_H + PANEL_ROW_GAP;
@@ -827,24 +562,17 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         for (int t = 0; t < tc && n < max_e; t++) {
             PanelEntry *tr = &entries[n++];
             memset(tr, 0, sizeof(*tr));
-            tr->is_header = 0;
-            tr->item_idx = sel_idx++;
-            tr->y = y;
-            tr->h = PANEL_ROW_H;
-            copy_utf8_trunc(tr->label, sizeof(tr->label), fmt_labels[t], 63);
+            tr->item_idx = sel_idx++; tr->y = y; tr->h = PANEL_ROW_H;
+            utf8_copy_trunc(tr->label, sizeof(tr->label), fmt_labels[t], 63);
             tr->checked = (m->sub_enabled && t == m->cur_sub_track_idx);
             y += PANEL_ROW_H + PANEL_ROW_GAP;
         }
 
-        /* Section 2: Size (48 / 60 / 72) */
         y += 12;
         if (n < max_e) {
             PanelEntry *h = &entries[n++];
             memset(h, 0, sizeof(*h));
-            h->is_header = 1;
-            h->item_idx = -1;
-            h->y = y;
-            h->h = PANEL_SEC_H;
+            h->is_header = 1; h->item_idx = -1; h->y = y; h->h = PANEL_SEC_H;
             snprintf(h->label, sizeof(h->label), "الحجم");
             y += PANEL_SEC_H;
         }
@@ -852,34 +580,24 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         for (int s = 0; s < 3 && n < max_e; s++) {
             PanelEntry *sr = &entries[n++];
             memset(sr, 0, sizeof(*sr));
-            sr->is_header = 0;
-            sr->item_idx = sel_idx++;
-            sr->y = y;
-            sr->h = PANEL_ROW_H;
+            sr->item_idx = sel_idx++; sr->y = y; sr->h = PANEL_ROW_H;
             snprintf(sr->label, sizeof(sr->label), "%s", sz_names[s]);
             sr->checked = (m->sub_size_level == s);
             y += PANEL_ROW_H + PANEL_ROW_GAP;
         }
 
-        /* Section 3: Subtitle Sync Offset (Left/Right +-0.5s, OK resets) */
         y += 12;
         if (n < max_e) {
             PanelEntry *h = &entries[n++];
             memset(h, 0, sizeof(*h));
-            h->is_header = 1;
-            h->item_idx = -1;
-            h->y = y;
-            h->h = PANEL_SEC_H;
+            h->is_header = 1; h->item_idx = -1; h->y = y; h->h = PANEL_SEC_H;
             snprintf(h->label, sizeof(h->label), "التزامن  (◀ / ▶)");
             y += PANEL_SEC_H;
         }
         if (n < max_e) {
             PanelEntry *sy = &entries[n++];
             memset(sy, 0, sizeof(*sy));
-            sy->is_header = 0;
-            sy->item_idx = sel_idx++;
-            sy->y = y;
-            sy->h = PANEL_ROW_H;
+            sy->item_idx = sel_idx++; sy->y = y; sy->h = PANEL_ROW_H;
             if (fabs(m->sub_offset_sec) < 0.05) {
                 snprintf(sy->label, sizeof(sy->label), "مزامنة الترجمة:  0.0 ث");
             } else {
@@ -892,10 +610,7 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         if (n < max_e) {
             PanelEntry *h = &entries[n++];
             memset(h, 0, sizeof(*h));
-            h->is_header = 1;
-            h->item_idx = -1;
-            h->y = y;
-            h->h = PANEL_SEC_H;
+            h->is_header = 1; h->item_idx = -1; h->y = y; h->h = PANEL_SEC_H;
             int snum = m->drawer_season_num > 0 ? m->drawer_season_num : 1;
             if (m->drawer_season_count > 1) {
                 snprintf(h->label, sizeof(h->label), "الموسم %d  (%d/%d)  ◀ / ▶",
@@ -911,16 +626,13 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         for (int i = 0; i < ec && n < max_e; i++) {
             PanelEntry *ep = &entries[n++];
             memset(ep, 0, sizeof(*ep));
-            ep->is_header = 0;
-            ep->item_idx = i;
-            ep->y = y;
-            ep->h = PANEL_ROW_H;
+            ep->item_idx = i; ep->y = y; ep->h = PANEL_ROW_H;
             int enum_v = (m->ep_nums && m->ep_nums[i] > 0) ? m->ep_nums[i] : (i + 1);
             const char *lbl = (m->ep_labels && m->ep_labels[i] && m->ep_labels[i][0])
                 ? m->ep_labels[i] : NULL;
             if (lbl) {
                 char ep_short[56];
-                copy_utf8_trunc(ep_short, sizeof(ep_short), lbl, 52);
+                utf8_copy_trunc(ep_short, sizeof(ep_short), lbl, 52);
                 snprintf(ep->label, sizeof(ep->label), "الحلقة %d - %s", enum_v, ep_short);
             } else {
                 snprintf(ep->label, sizeof(ep->label), "الحلقة %d", enum_v);
@@ -942,9 +654,7 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         if (n < max_e) {
             PanelEntry *e = &entries[n++];
             memset(e, 0, sizeof(*e));
-            e->item_idx = 0;
-            e->y = y;
-            e->h = PANEL_ROW_H;
+            e->item_idx = 0; e->y = y; e->h = PANEL_ROW_H;
             snprintf(e->label, sizeof(e->label), "سرعة التشغيل:  %s", rate_str);
             e->checked = (fabs(pr - 1.0) >= 0.05);
             y += PANEL_ROW_H + PANEL_ROW_GAP;
@@ -952,9 +662,7 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         if (n < max_e) {
             PanelEntry *e = &entries[n++];
             memset(e, 0, sizeof(*e));
-            e->item_idx = 1;
-            e->y = y;
-            e->h = PANEL_ROW_H;
+            e->item_idx = 1; e->y = y; e->h = PANEL_ROW_H;
             snprintf(e->label, sizeof(e->label), "خطوة التقديم:  %d ثانية", step);
             e->checked = (step != 10);
             y += PANEL_ROW_H + PANEL_ROW_GAP;
@@ -962,9 +670,7 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         if (n < max_e) {
             PanelEntry *e = &entries[n++];
             memset(e, 0, sizeof(*e));
-            e->item_idx = 2;
-            e->y = y;
-            e->h = PANEL_ROW_H;
+            e->item_idx = 2; e->y = y; e->h = PANEL_ROW_H;
             snprintf(e->label, sizeof(e->label), "الحلقة التالية تلقائياً:  %s",
                      m->auto_play_next_episode ? "مفعّل" : "متوقف");
             e->checked = m->auto_play_next_episode ? 1 : 0;
@@ -973,9 +679,7 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         if (n < max_e) {
             PanelEntry *e = &entries[n++];
             memset(e, 0, sizeof(*e));
-            e->item_idx = 3;
-            e->y = y;
-            e->h = PANEL_ROW_H;
+            e->item_idx = 3; e->y = y; e->h = PANEL_ROW_H;
             snprintf(e->label, sizeof(e->label), "عرض الفيديو:  %s",
                      m->video_scale_mode == 1 ? "ملء الشاشة (تكبير)" : "ملاءمة طبيعية");
             e->checked = (m->video_scale_mode == 1);
@@ -984,9 +688,7 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         if (n < max_e) {
             PanelEntry *e = &entries[n++];
             memset(e, 0, sizeof(*e));
-            e->item_idx = 4;
-            e->y = y;
-            e->h = PANEL_ROW_H;
+            e->item_idx = 4; e->y = y; e->h = PANEL_ROW_H;
             snprintf(e->label, sizeof(e->label), "معلومات المطور:  %s",
                      m->show_dev_hud ? "مفعّل" : "مخفي");
             e->checked = m->show_dev_hud ? 1 : 0;
@@ -994,7 +696,11 @@ static int build_panel_entries(const PlayerUiModel *m, PanelEntry *entries, int 
         }
     }
 
-    if (out_total_h) *out_total_h = y + 16;
+    g_panel_entry_count = n;
+    g_panel_total_h = y + 16;
+    g_panel_cache_sig = sig;
+    g_panel_cache_valid = 1;
+    if (out_total_h) *out_total_h = g_panel_total_h;
     return n;
 }
 
@@ -1002,7 +708,6 @@ int pui_popup_item_count(const PlayerUiModel *m) {
     if (!m) return 0;
     if (m->popup == PUI_POPUP_QUALITY) return m->quality_count;
     if (m->popup == PUI_POPUP_SUBTITLES) {
-        /* 0: Off, 1..tc: tracks, +3 sizes, +1 sync offset = 5 + tc */
         int tc = m->sub_track_count;
         if (tc > PUI_MAX_SUB_TRACKS) tc = PUI_MAX_SUB_TRACKS;
         return 5 + tc;
@@ -1034,7 +739,7 @@ SDL_Rect pui_popup_item_rect(SDL_Rect box, int item_idx) {
 
 SDL_Rect pui_popup_item_rect_scrolled(const PlayerUiModel *m, int item_idx) {
     int total_h = 0;
-    int n = build_panel_entries(m, g_panel_entries, PANEL_MAX_ENTRIES, &total_h);
+    int n = get_panel_entries_cached(m, &total_h);
     for (int i = 0; i < n; i++) {
         if (!g_panel_entries[i].is_header && g_panel_entries[i].item_idx == item_idx) {
             SDL_Rect r = {
@@ -1052,14 +757,14 @@ SDL_Rect pui_popup_item_rect_scrolled(const PlayerUiModel *m, int item_idx) {
 
 int pui_popup_max_scroll(const PlayerUiModel *m) {
     int total_h = 0;
-    build_panel_entries(m, g_panel_entries, PANEL_MAX_ENTRIES, &total_h);
+    get_panel_entries_cached(m, &total_h);
     int max_s = total_h - PANEL_LIST_H;
     return max_s > 0 ? max_s : 0;
 }
 
 int pui_popup_ensure_visible(const PlayerUiModel *m, int sel, int scroll_y) {
     int total_h = 0;
-    int n = build_panel_entries(m, g_panel_entries, PANEL_MAX_ENTRIES, &total_h);
+    int n = get_panel_entries_cached(m, &total_h);
     int max_s = total_h - PANEL_LIST_H;
     if (max_s < 0) max_s = 0;
 
@@ -1079,7 +784,7 @@ int pui_popup_ensure_visible(const PlayerUiModel *m, int sel, int scroll_y) {
 
 int pui_hit_test_center(int mx, int my) {
     for (int i = 0; i < 3; i++) {
-        if (pt_in(mx, my, pui_center_btn_rect(i))) return i;
+        if (util_pt_in(mx, my, pui_center_btn_rect(i))) return i;
     }
     return -1;
 }
@@ -1087,14 +792,14 @@ int pui_hit_test_center(int mx, int my) {
 int pui_hit_test_center_ex(int mx, int my, int is_series) {
     int cnt = is_series ? 5 : 3;
     for (int i = 0; i < cnt; i++) {
-        if (pt_in(mx, my, pui_center_btn_rect_ex(i, is_series))) return i;
+        if (util_pt_in(mx, my, pui_center_btn_rect_ex(i, is_series))) return i;
     }
     return -1;
 }
 
 int pui_hit_test_tools(int mx, int my) {
     for (int i = 0; i < 3; i++) {
-        if (pt_in(mx, my, pui_tool_btn_rect(i))) return i;
+        if (util_pt_in(mx, my, pui_tool_btn_rect(i))) return i;
     }
     return -1;
 }
@@ -1102,7 +807,7 @@ int pui_hit_test_tools(int mx, int my) {
 int pui_hit_test_tools_ex(int mx, int my, int is_series) {
     int cnt = is_series ? 4 : 3;
     for (int i = 0; i < cnt; i++) {
-        if (pt_in(mx, my, pui_tool_btn_rect_ex(i, is_series))) return i;
+        if (util_pt_in(mx, my, pui_tool_btn_rect_ex(i, is_series))) return i;
     }
     return -1;
 }
@@ -1112,7 +817,7 @@ int pui_hit_test_popup(const PlayerUiModel *m, int mx, int my) {
     if (mx < 0 || mx > PANEL_W || my < PANEL_LIST_TOP || my > PANEL_LIST_BOT) return -1;
 
     int total_h = 0;
-    int n = build_panel_entries(m, g_panel_entries, PANEL_MAX_ENTRIES, &total_h);
+    int n = get_panel_entries_cached(m, &total_h);
     for (int i = 0; i < n; i++) {
         if (g_panel_entries[i].is_header) continue;
         SDL_Rect r = {
@@ -1121,7 +826,7 @@ int pui_hit_test_popup(const PlayerUiModel *m, int mx, int my) {
             PANEL_W - PANEL_PAD_X * 2,
             g_panel_entries[i].h
         };
-        if (pt_in(mx, my, r)) return g_panel_entries[i].item_idx;
+        if (util_pt_in(mx, my, r)) return g_panel_entries[i].item_idx;
     }
     return -1;
 }
@@ -1190,7 +895,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         text_draw_w(te, emsg ? emsg : "حدث خطأ غير متوقع", 960, 476, 30, TEXT_WEIGHT_REGULAR,
                     COL_TEXT_SUB, TEXT_ALIGN_CENTER, 880, 0);
         SDL_Rect rbtn = pui_retry_btn_rect();
-        SDL_Rect rscaled = scale_rect_center(rbtn, 1.06f);
+        SDL_Rect rscaled = util_scale_rect_c(rbtn, 1.06f);
         ui_fx_draw_focus_pill(ren, rscaled, 40, accent, 1.0f, 1.0f);
         text_draw_mid_w(te, "إعادة المحاولة", rscaled.x + rscaled.w / 2, rscaled.y + rscaled.h / 2,
                         32, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_CENTER, rscaled.w - 32, 0);
@@ -1201,14 +906,14 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         m->popup == PUI_POPUP_NONE && !m->vst.has_error && !m->stream_failed) {
         SDL_Rect base_r = pui_skip_intro_btn_rect(m->show_osd);
         int foc = (m->focus_zone == PUI_ZONE_SKIP_INTRO);
-        SDL_Rect r = foc ? scale_rect_center(base_r, 1.06f) : base_r;
+        SDL_Rect r = foc ? util_scale_rect_c(base_r, 1.06f) : base_r;
         if (foc) {
             ui_fx_draw_focus_pill(ren, r, 37, accent, 1.0f, 1.0f);
         } else {
             ui_fx_draw_glass_pill(ren, r, 37, 0.96f, accent, 0.0f);
             ui_stroke_rounded_rect(ren, r, 37, 2, accent);
         }
-        draw_icon(ren, PUI_ICON_NEXT_EP, r.x + 42, r.y + r.h / 2, 30, foc ? COL_WHITE : accent);
+        ui_fx_draw_icon(ren, UI_ICON_NEXT_EP, r.x + 42, r.y + r.h / 2, 30, foc ? COL_WHITE : accent);
         text_draw_mid_w(te, "تخطي المقدمة", r.x + r.w - 28, r.y + r.h / 2, 30,
                         TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 86, 0);
     }
@@ -1233,8 +938,8 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         SDL_Rect can_b = pui_next_ep_cancel_rect();
         int now_foc = (m->focus_zone == PUI_ZONE_NEXT_EP && m->focus_col == 0);
         int can_foc = (m->focus_zone == PUI_ZONE_NEXT_EP && m->focus_col == 1);
-        SDL_Rect now_r = now_foc ? scale_rect_center(now_b, 1.06f) : now_b;
-        SDL_Rect can_r = can_foc ? scale_rect_center(can_b, 1.06f) : can_b;
+        SDL_Rect now_r = now_foc ? util_scale_rect_c(now_b, 1.06f) : now_b;
+        SDL_Rect can_r = can_foc ? util_scale_rect_c(can_b, 1.06f) : can_b;
 
         if (now_foc) {
             ui_fx_draw_focus_pill(ren, now_r, 29, accent, 1.0f, 1.0f);
@@ -1259,22 +964,22 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
 
     if (!m->show_osd) return;
 
-    /* 1. Smooth alpha gradient scrims */
-    draw_scrim_top(ren, SCRIM_TOP_H);
-    draw_scrim_bottom(ren, SCRIM_BOT_H);
+    /* 1. Smooth alpha gradient scrims via unified ui_fx_draw_vscrim */
+    ui_fx_draw_vscrim(ren, (SDL_Rect){ 0, 0, 1920, SCRIM_TOP_H }, (SDL_Color){ 0, 0, 0, 217 }, 1);
+    ui_fx_draw_vscrim(ren, (SDL_Rect){ 0, 1080 - SCRIM_BOT_H, 1920, SCRIM_BOT_H }, (SDL_Color){ 0, 0, 0, 217 }, 0);
 
     /* 2. Top Zone: Liquid-Glass Back Button (80x80, r = 40) + Title + Header Badges (r = 24) */
     if (m->popup == PUI_POPUP_NONE) {
         SDL_Rect back_b = pui_back_btn_rect();
         int back_foc = (m->focus_zone == PUI_ZONE_TOP);
-        SDL_Rect back_r = back_foc ? scale_rect_center(back_b, 1.1f) : back_b;
+        SDL_Rect back_r = back_foc ? util_scale_rect_c(back_b, 1.1f) : back_b;
         if (back_foc) {
             ui_fx_draw_focus_pill(ren, back_r, 44, accent, 1.0f, 1.0f);
         } else {
             ui_fx_draw_glass_pill(ren, back_b, 40, 0.88f, accent, 0.0f);
         }
-        draw_icon(ren, PUI_ICON_BACK, back_r.x + back_r.w / 2, back_r.y + back_r.h / 2,
-                  back_foc ? 42 : 38, COL_WHITE);
+        ui_fx_draw_icon(ren, UI_ICON_BACK, back_r.x + back_r.w / 2, back_r.y + back_r.h / 2,
+                        back_foc ? 42 : 38, COL_WHITE);
     }
 
     if (m->title && m->title[0]) {
@@ -1325,7 +1030,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             int disabled = (is_prev && !m->has_prev_ep) || (is_next && !m->has_next_ep);
             int foc = (!disabled && m->focus_zone == PUI_ZONE_CENTER && m->focus_col == c);
 
-            SDL_Rect r = foc ? scale_rect_center(base_r, 1.1f) : base_r;
+            SDL_Rect r = foc ? util_scale_rect_c(base_r, 1.1f) : base_r;
             int cx = r.x + r.w / 2;
             int cy = r.y + r.h / 2;
             int rad = r.w / 2;
@@ -1339,14 +1044,14 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             SDL_Color fg = disabled ? COL_FG_DIM : COL_WHITE;
             if (is_primary) {
                 int isz = foc ? 74 : 66;
-                draw_icon(ren, m->vst.paused ? PUI_ICON_PLAY : PUI_ICON_PAUSE, cx, cy, isz, fg);
+                ui_fx_draw_icon(ren, m->vst.paused ? UI_ICON_PLAY : UI_ICON_PAUSE, cx, cy, isz, fg);
             } else if (is_prev || is_next) {
                 int isz = foc ? 44 : 40;
-                draw_icon(ren, is_prev ? PUI_ICON_PREV_EP : PUI_ICON_NEXT_EP, cx, cy, isz, fg);
+                ui_fx_draw_icon(ren, is_prev ? UI_ICON_PREV_EP : UI_ICON_NEXT_EP, cx, cy, isz, fg);
             } else {
                 int isz = foc ? 44 : 40;
-                draw_icon(ren, is_seek_back ? PUI_ICON_SEEK_BACK : PUI_ICON_SEEK_FWD,
-                          cx, cy - 12, isz, fg);
+                ui_fx_draw_icon(ren, is_seek_back ? UI_ICON_SEEK_BACK : UI_ICON_SEEK_FWD,
+                                cx, cy - 12, isz, fg);
                 text_draw_mid_w(te, step_lbl, cx, cy + 26, 26, TEXT_WEIGHT_BOLD,
                                 fg, TEXT_ALIGN_CENTER, 72, 0);
             }
@@ -1400,32 +1105,32 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         int is_ser = m->is_series_ep ? 1 : 0;
         int tool_cnt = is_ser ? 4 : 3;
         char tlbl[4][72];
-        PuiIconId ticons[4];
+        UiIconId ticons[4];
 
         char qshort[28];
-        copy_utf8_trunc(qshort, sizeof(qshort),
+        utf8_copy_trunc(qshort, sizeof(qshort),
                         (m->quality_label && m->quality_label[0]) ? m->quality_label : "", 24);
         snprintf(tlbl[0], sizeof(tlbl[0]), "الجودة  %s", qshort);
-        ticons[0] = PUI_ICON_QUALITY;
+        ticons[0] = UI_ICON_QUALITY;
 
         snprintf(tlbl[1], sizeof(tlbl[1]), "الترجمة  %s",
                  m->sub_enabled ? (m->sub_cue_count > 0 ? "مفعّلة" : "...") : "متوقفة");
-        ticons[1] = PUI_ICON_SUBTITLES;
+        ticons[1] = UI_ICON_SUBTITLES;
 
         if (is_ser) {
             snprintf(tlbl[2], sizeof(tlbl[2]), "الحلقات");
-            ticons[2] = PUI_ICON_EPISODES;
+            ticons[2] = UI_ICON_EPISODES;
             snprintf(tlbl[3], sizeof(tlbl[3]), "الإعدادات");
-            ticons[3] = PUI_ICON_SETTINGS;
+            ticons[3] = UI_ICON_SETTINGS;
         } else {
             snprintf(tlbl[2], sizeof(tlbl[2]), "الإعدادات");
-            ticons[2] = PUI_ICON_SETTINGS;
+            ticons[2] = UI_ICON_SETTINGS;
         }
 
         for (int i = 0; i < tool_cnt; i++) {
             SDL_Rect base_r = pui_tool_btn_rect_ex(i, is_ser);
             int foc = (m->focus_zone == PUI_ZONE_TOOLS && m->focus_col == i);
-            SDL_Rect r = foc ? scale_rect_center(base_r, 1.07f) : base_r;
+            SDL_Rect r = foc ? util_scale_rect_c(base_r, 1.07f) : base_r;
 
             if (foc) {
                 ui_fx_draw_focus_pill(ren, r, 40, accent, 1.0f, 1.0f);
@@ -1436,7 +1141,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             int icon_sz = foc ? 36 : 34;
             int icon_cx = r.x + r.w - 40;
             int cy = r.y + r.h / 2;
-            draw_icon(ren, ticons[i], icon_cx, cy, icon_sz, COL_WHITE);
+            ui_fx_draw_icon(ren, ticons[i], icon_cx, cy, icon_sz, COL_WHITE);
             text_draw_mid_w(te, tlbl[i], icon_cx - 32, cy, 32,
                             foc ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
                             COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 86, 0);
@@ -1450,15 +1155,12 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         SDL_SetRenderDrawColor(ren, 14, 15, 22, 226);
         SDL_RenderFillRect(ren, &box);
 
-        /* Subtle 6% accent right-edge band */
         SDL_Rect band_r = { PANEL_W - 180, 0, 180, 1080 };
         ui_fx_draw_melt_ramp(ren, band_r, (SDL_Color){ accent.r, accent.g, accent.b, 16 }, 1);
 
-        /* Soft top sheen over top ~220px */
         SDL_Rect sheen_r = { 0, 0, PANEL_W, 488 };
         ui_fx_draw_top_sheen(ren, sheen_r, 24);
 
-        /* Crisp 2px WHITE_A(48) divider */
         SDL_Rect border_r = { PANEL_W - 2, 0, 2, 1080 };
         SDL_SetRenderDrawColor(ren, 255, 255, 255, 48);
         SDL_RenderFillRect(ren, &border_r);
@@ -1472,7 +1174,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
                     COL_WHITE, TEXT_ALIGN_RIGHT, PANEL_W - PANEL_PAD_X * 2, 0);
 
         int total_h = 0;
-        int n = build_panel_entries(m, g_panel_entries, PANEL_MAX_ENTRIES, &total_h);
+        int n = get_panel_entries_cached(m, &total_h);
 
         SDL_Rect clip = { 0, PANEL_LIST_TOP, PANEL_W, PANEL_LIST_H };
         SDL_RenderSetClipRect(ren, &clip);
@@ -1489,7 +1191,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             } else {
                 int sel = (e->item_idx == m->popup_sel);
                 SDL_Rect base_r = { PANEL_PAD_X, sy, PANEL_W - PANEL_PAD_X * 2, e->h };
-                SDL_Rect r = sel ? scale_rect_center(base_r, 1.05f) : base_r;
+                SDL_Rect r = sel ? util_scale_rect_c(base_r, 1.05f) : base_r;
 
                 if (sel) {
                     ui_fx_draw_focus_pill(ren, r, 22, accent, 1.0f, 1.0f);
@@ -1499,8 +1201,8 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
 
                 int rcy = r.y + r.h / 2;
                 if (e->checked) {
-                    draw_icon(ren, PUI_ICON_CHECK, r.x + 34, rcy, 34,
-                              sel ? COL_WHITE : accent);
+                    ui_fx_draw_icon(ren, UI_ICON_CHECK, r.x + 34, rcy, 34,
+                                    sel ? COL_WHITE : accent);
                 }
                 text_draw_mid_w(te, e->label, r.x + r.w - 24, rcy, 32,
                                 sel ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,

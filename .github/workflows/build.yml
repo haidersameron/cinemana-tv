@@ -31,9 +31,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libsdl2-dev file
           gcc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra \
-            -Wno-unused-function -Wno-unused-parameter -DCINEMANA_HOST_TEST \
+            -Wno-unused-function -Wno-unused-parameter -DCINEMANA_HOST_TEST -DCINEMANA_HTTP_LINKED \
             -I/usr/include/SDL2 -Isrc -Ithird_party \
-            scripts/test-native.c src/arabic.c src/progress.c src/settings.c \
+            scripts/test-native.c src/util.c src/http.c src/poster_cache.c src/arabic.c src/progress.c src/settings.c \
             src/subtitles.c src/player_ui.c src/home_ui.c src/ui_fx.c src/catalog.c \
             src/search_fuzzy.c src/video_webos.c third_party/cJSON.c -ldl -lpthread -lm -o /tmp/test-native
           /tmp/test-native

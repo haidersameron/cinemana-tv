@@ -1,5 +1,6 @@
 #include "catalog.h"
 #include "arabic.h"
+#include "util.h"
 #include "../third_party/cJSON.h"
 
 #include <ctype.h>
@@ -18,9 +19,12 @@ void catalog_list_init(CatalogList *cl) {
 void catalog_list_reset(CatalogList *cl) {
     if (!cl) return;
     free(cl->items);
+    free(cl->hash_slots);
     cl->items = NULL;
+    cl->hash_slots = NULL;
     cl->count = 0;
     cl->capacity = 0;
+    cl->hash_cap = 0;
     cl->next_page = 0;
     cl->next_offset = 0;
     cl->has_more = 1;
@@ -32,22 +36,57 @@ void catalog_list_reset(CatalogList *cl) {
 void catalog_list_free(CatalogList *cl) {
     if (!cl) return;
     free(cl->items);
+    free(cl->hash_slots);
     memset(cl, 0, sizeof(*cl));
+}
+
+static int catalog_list_rehash(CatalogList *cl, int min_cap) {
+    int ncap = 64;
+    while (ncap < min_cap) ncap <<= 1;
+    int *nslots = (int *)calloc((size_t)ncap, sizeof(int));
+    if (!nslots) return 0;
+    int mask = ncap - 1;
+    for (int i = 0; i < cl->count; i++) {
+        uint64_t h = util_fnv1a_64(cl->items[i].id);
+        int pos = (int)(h & (uint64_t)mask);
+        while (nslots[pos] != 0) pos = (pos + 1) & mask;
+        nslots[pos] = i + 1;
+    }
+    free(cl->hash_slots);
+    cl->hash_slots = nslots;
+    cl->hash_cap = ncap;
+    return 1;
+}
+
+static int catalog_list_find_id(const CatalogList *cl, const char *id) {
+    if (cl->hash_slots && cl->hash_cap > 0) {
+        int mask = cl->hash_cap - 1;
+        int pos = (int)(util_fnv1a_64(id) & (uint64_t)mask);
+        while (cl->hash_slots[pos] != 0) {
+            int idx = cl->hash_slots[pos] - 1;
+            if (strcmp(cl->items[idx].id, id) == 0) return idx;
+            pos = (pos + 1) & mask;
+        }
+        return -1;
+    }
+    for (int i = 0; i < cl->count; i++) {
+        if (strcmp(cl->items[i].id, id) == 0) return i;
+    }
+    return -1;
 }
 
 int catalog_list_push_dedup(CatalogList *cl, const CatalogItem *item) {
     if (!cl || !item || !item->id[0]) return 0;
-    for (int i = 0; i < cl->count; i++) {
-        if (strcmp(cl->items[i].id, item->id) == 0) {
-            if (item->match_score > cl->items[i].match_score) {
-                cl->items[i].match_score = item->match_score;
-            }
-            if (!cl->items[i].alt_title[0] && item->alt_title[0]) {
-                snprintf(cl->items[i].alt_title, sizeof(cl->items[i].alt_title),
-                         "%s", item->alt_title);
-            }
-            return 0;
+    int existing = catalog_list_find_id(cl, item->id);
+    if (existing >= 0) {
+        if (item->match_score > cl->items[existing].match_score) {
+            cl->items[existing].match_score = item->match_score;
         }
+        if (!cl->items[existing].alt_title[0] && item->alt_title[0]) {
+            snprintf(cl->items[existing].alt_title, sizeof(cl->items[existing].alt_title),
+                     "%s", item->alt_title);
+        }
+        return 0;
     }
     if (cl->count >= cl->capacity) {
         int new_cap = (cl->capacity <= 0) ? 32 : (cl->capacity * 2);
@@ -56,7 +95,22 @@ int catalog_list_push_dedup(CatalogList *cl, const CatalogItem *item) {
         cl->items = grown;
         cl->capacity = new_cap;
     }
-    cl->items[cl->count++] = *item;
+    int idx = cl->count++;
+    cl->items[idx] = *item;
+
+    /* Lazily build / grow open-addressed hash table once list exceeds 16 items */
+    if (!cl->hash_slots && cl->count >= 16) {
+        catalog_list_rehash(cl, cl->count * 2);
+    } else if (cl->hash_slots) {
+        if ((cl->count + 1) * 10 >= cl->hash_cap * 7) {
+            catalog_list_rehash(cl, cl->hash_cap * 2);
+        } else {
+            int mask = cl->hash_cap - 1;
+            int pos = (int)(util_fnv1a_64(item->id) & (uint64_t)mask);
+            while (cl->hash_slots[pos] != 0) pos = (pos + 1) & mask;
+            cl->hash_slots[pos] = idx + 1;
+        }
+    }
     return 1;
 }
 
@@ -73,6 +127,9 @@ static int cmp_score_desc(const void *a, const void *b) {
 void catalog_list_sort_by_score(CatalogList *cl) {
     if (!cl || cl->count <= 1 || !cl->items) return;
     qsort(cl->items, (size_t)cl->count, sizeof(CatalogItem), cmp_score_desc);
+    if (cl->hash_slots && cl->hash_cap > 0) {
+        catalog_list_rehash(cl, cl->hash_cap);
+    }
 }
 
 void series_detail_clear_meta(SeriesDetailState *sd) {
@@ -97,11 +154,15 @@ void series_detail_clear_meta(SeriesDetailState *sd) {
     sd->embedded_sub_count = 0;
     sd->info_loading = 0;
     sd->info_ready = 0;
+    sd->ep_cache_valid = 0;
+    sd->cached_ep_count = 0;
 }
 
 void series_detail_rebuild_seasons(SeriesDetailState *sd) {
     if (!sd) return;
     sd->season_count = 0;
+    sd->ep_cache_valid = 0;
+    sd->cached_ep_count = 0;
     for (int i = 0; i < sd->episodes.count; i++) {
         int s = sd->episodes.items[i].season_num;
         if (s <= 0) s = 1;
@@ -110,22 +171,30 @@ void series_detail_rebuild_seasons(SeriesDetailState *sd) {
             if (sd->seasons[k] == s) { found = 1; break; }
         }
         if (!found && sd->season_count < MAX_SERIES_SEASONS) {
-            sd->seasons[sd->season_count++] = s;
-        }
-    }
-    /* Sort season numbers ascending */
-    for (int i = 0; i < sd->season_count; i++) {
-        for (int j = i + 1; j < sd->season_count; j++) {
-            if (sd->seasons[j] < sd->seasons[i]) {
-                int tmp = sd->seasons[i];
-                sd->seasons[i] = sd->seasons[j];
-                sd->seasons[j] = tmp;
+            /* Insert in ascending order */
+            int pos = sd->season_count++;
+            while (pos > 0 && sd->seasons[pos - 1] > s) {
+                sd->seasons[pos] = sd->seasons[pos - 1];
+                pos--;
             }
+            sd->seasons[pos] = s;
         }
     }
     if (sd->active_season_idx < 0 || sd->active_season_idx >= sd->season_count) {
         sd->active_season_idx = 0;
     }
+}
+
+typedef struct {
+    int idx;
+    int ep_num;
+} EpSortPair;
+
+static int cmp_ep_pair_asc(const void *a, const void *b) {
+    const EpSortPair *pa = (const EpSortPair *)a;
+    const EpSortPair *pb = (const EpSortPair *)b;
+    if (pa->ep_num != pb->ep_num) return (pa->ep_num < pb->ep_num) ? -1 : 1;
+    return (pa->idx < pb->idx) ? -1 : (pa->idx > pb->idx ? 1 : 0);
 }
 
 int series_detail_filter_episodes(const SeriesDetailState *sd, int *out_indices, int max_out) {
@@ -139,26 +208,44 @@ int series_detail_filter_episodes_by_season(const SeriesDetailState *sd, int sea
                                             int *out_indices, int max_out) {
     if (!sd || !out_indices || max_out <= 0) return 0;
     int target_s = (season_num > 0) ? season_num : 1;
+    EpSortPair pairs[512];
+    int cap = max_out < 512 ? max_out : 512;
     int n = 0;
-    for (int i = 0; i < sd->episodes.count && n < max_out; i++) {
+    int sorted = 1;
+    int prev_ep = -1;
+    for (int i = 0; i < sd->episodes.count && n < cap; i++) {
         int s = sd->episodes.items[i].season_num;
         if (s <= 0) s = 1;
         if (s == target_s) {
-            out_indices[n++] = i;
+            int ep = sd->episodes.items[i].episode_num;
+            if (n > 0 && ep < prev_ep) sorted = 0;
+            prev_ep = ep;
+            pairs[n].idx = i;
+            pairs[n].ep_num = ep;
+            n++;
         }
     }
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-            int ea = sd->episodes.items[out_indices[i]].episode_num;
-            int eb = sd->episodes.items[out_indices[j]].episode_num;
-            if (eb < ea) {
-                int tmp = out_indices[i];
-                out_indices[i] = out_indices[j];
-                out_indices[j] = tmp;
-            }
-        }
+    if (n > 1 && !sorted) {
+        qsort(pairs, (size_t)n, sizeof(EpSortPair), cmp_ep_pair_asc);
     }
+    for (int i = 0; i < n; i++) out_indices[i] = pairs[i].idx;
     return n;
+}
+
+int series_detail_get_cached_episodes(SeriesDetailState *sd, const int **out_indices) {
+    if (out_indices) *out_indices = NULL;
+    if (!sd || sd->season_count <= 0) return 0;
+    int sidx = sd->active_season_idx;
+    if (sidx < 0 || sidx >= sd->season_count) sidx = 0;
+    int season_num = sd->seasons[sidx];
+    if (!sd->ep_cache_valid || sd->cached_ep_season != season_num) {
+        sd->cached_ep_count = series_detail_filter_episodes_by_season(
+            sd, season_num, sd->cached_ep_indices, 512);
+        sd->cached_ep_season = season_num;
+        sd->ep_cache_valid = 1;
+    }
+    if (out_indices) *out_indices = sd->cached_ep_indices;
+    return sd->cached_ep_count;
 }
 
 int series_detail_find_adjacent_episode(const SeriesDetailState *sd,
@@ -194,7 +281,6 @@ int series_detail_find_adjacent_episode(const SeriesDetailState *sd,
             if (out) *out = sd->episodes.items[idxs[cur_pos + 1]];
             return 1;
         }
-        /* Fallback if cur_ep wasn't exact match: find smallest episode_num > cur_ep */
         if (cur_pos < 0) {
             for (int i = 0; i < n; i++) {
                 if (sd->episodes.items[idxs[i]].episode_num > cur_ep) {
@@ -203,7 +289,6 @@ int series_detail_find_adjacent_episode(const SeriesDetailState *sd,
                 }
             }
         }
-        /* Cross into next season -> first episode */
         if (cur_s_idx + 1 < sd->season_count) {
             int next_s = sd->seasons[cur_s_idx + 1];
             int n2 = series_detail_filter_episodes_by_season(sd, next_s, idxs, 512);
@@ -217,7 +302,6 @@ int series_detail_find_adjacent_episode(const SeriesDetailState *sd,
             if (out) *out = sd->episodes.items[idxs[cur_pos - 1]];
             return 1;
         }
-        /* Fallback if cur_ep wasn't exact match: find largest episode_num < cur_ep */
         if (cur_pos < 0) {
             for (int i = n - 1; i >= 0; i--) {
                 if (sd->episodes.items[idxs[i]].episode_num < cur_ep) {
@@ -226,7 +310,6 @@ int series_detail_find_adjacent_episode(const SeriesDetailState *sd,
                 }
             }
         }
-        /* Cross into previous season -> last episode */
         if (cur_s_idx - 1 >= 0) {
             int prev_s = sd->seasons[cur_s_idx - 1];
             int n2 = series_detail_filter_episodes_by_season(sd, prev_s, idxs, 512);
@@ -239,47 +322,12 @@ int series_detail_find_adjacent_episode(const SeriesDetailState *sd,
     return 0;
 }
 
-static int str_icontains(const char *haystack, const char *needle) {
-    if (!haystack || !needle || !needle[0]) return 0;
-    size_t nlen = strlen(needle);
-    for (const char *p = haystack; *p; p++) {
-        if (strncasecmp(p, needle, nlen) == 0) return 1;
-    }
-    return 0;
-}
-
-static const char *local_json_str(const cJSON *obj, const char *key) {
-    if (!obj || !key) return NULL;
-    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
-        return it->valuestring;
-    }
-    return NULL;
-}
-
 double catalog_json_double(const cJSON *obj, const char *key, double def_val) {
-    if (!obj || !key) return def_val;
-    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsNumber(it) && isfinite(it->valuedouble)) return it->valuedouble;
-    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
-        char *endp = NULL;
-        double v = strtod(it->valuestring, &endp);
-        if (endp != it->valuestring && isfinite(v)) return v;
-    }
-    return def_val;
+    return util_json_double(obj, key, def_val);
 }
 
 int catalog_json_bool(const cJSON *obj, const char *key, int def_val) {
-    if (!obj || !key) return def_val;
-    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (!it) return def_val;
-    if (cJSON_IsBool(it)) return cJSON_IsTrue(it) ? 1 : 0;
-    if (cJSON_IsNumber(it)) return (it->valuedouble != 0.0) ? 1 : 0;
-    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
-        if (strcasecmp(it->valuestring, "true") == 0 || strcmp(it->valuestring, "1") == 0) return 1;
-        if (strcasecmp(it->valuestring, "false") == 0 || strcmp(it->valuestring, "0") == 0) return 0;
-    }
-    return def_val;
+    return util_json_bool(obj, key, def_val);
 }
 
 int catalog_parse_group_meta(const cJSON *grp,
@@ -290,24 +338,19 @@ int catalog_parse_group_meta(const cJSON *grp,
 
     if (id_out && id_cap > 0) {
         id_out[0] = '\0';
-        const cJSON *gid = cJSON_GetObjectItemCaseSensitive(grp, "groupsID");
-        if (!gid || cJSON_IsNull(gid)) gid = cJSON_GetObjectItemCaseSensitive(grp, "id");
-        if (cJSON_IsString(gid) && gid->valuestring && gid->valuestring[0]) {
-            snprintf(id_out, id_cap, "%s", gid->valuestring);
-        } else if (cJSON_IsNumber(gid) && isfinite(gid->valuedouble)) {
-            snprintf(id_out, id_cap, "%.0f", gid->valuedouble);
-        }
+        util_json_copy_id(grp, "groupsID", id_out, id_cap);
+        util_json_copy_id(grp, "id", id_out, id_cap);
     }
 
     if (title_out && title_cap > 0) {
-        const char *gt = local_json_str(grp, "title");
-        if (!gt) gt = local_json_str(grp, "ar_title");
-        if (!gt) gt = local_json_str(grp, "en_title");
+        const char *gt = util_json_str(grp, "title");
+        if (!gt) gt = util_json_str(grp, "ar_title");
+        if (!gt) gt = util_json_str(grp, "en_title");
         snprintf(title_out, title_cap, "%s", gt ? gt : "مختارات");
     }
 
     if (has_pagination_out) {
-        *has_pagination_out = catalog_json_bool(grp, "hasPagination", 0);
+        *has_pagination_out = util_json_bool(grp, "hasPagination", 0);
     }
     return 1;
 }
@@ -319,7 +362,7 @@ int catalog_parse_intro_skips(const cJSON *info,
     if (!info || !cJSON_IsObject(info)) return 0;
 
     const cJSON *has_item = cJSON_GetObjectItemCaseSensitive(info, "hasIntroSkipping");
-    int has_flag = catalog_json_bool(info, "hasIntroSkipping", 0);
+    int has_flag = util_json_bool(info, "hasIntroSkipping", 0);
 
     int count = 0;
     const cJSON *arr = cJSON_GetObjectItemCaseSensitive(info, "introSkipping");
@@ -328,8 +371,8 @@ int catalog_parse_intro_skips(const cJSON *info,
         cJSON_ArrayForEach(el, arr) {
             if (count >= max_out) break;
             if (!cJSON_IsObject(el)) continue;
-            double s = catalog_json_double(el, "start", -1.0);
-            double e = catalog_json_double(el, "end", -1.0);
+            double s = util_json_double(el, "start", -1.0);
+            double e = util_json_double(el, "end", -1.0);
             if (s >= 0.0 && e > s) {
                 out[count].start_sec = s;
                 out[count].end_sec = e;
@@ -347,7 +390,7 @@ static int parse_res_height_str(const char *s) {
     if (!s) return 0;
     while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
     if (!*s) return 0;
-    if (strcasecmp(s, "4k") == 0 || str_icontains(s, "4k") || str_icontains(s, "uhd")) {
+    if (strcasecmp(s, "4k") == 0 || util_str_icontains(s, "4k") || util_str_icontains(s, "uhd")) {
         return 2160;
     }
     int v = atoi(s);
@@ -411,7 +454,7 @@ int catalog_score_stream_quality(const char *res_str, const char *url, const cha
     else if (v > 0)     score = 100 + (v / 10);
 
     if ((container && strcasecmp(container, "mp4") == 0) ||
-        (url && str_icontains(url, ".mp4"))) {
+        (url && util_str_icontains(url, ".mp4"))) {
         score += 50;
     }
     return score;
@@ -422,66 +465,38 @@ void catalog_infer_sub_lang(const char *type, const char *name, const char *url,
     if (!lang_out || lang_cap == 0) return;
     lang_out[0] = '\0';
 
+    static const struct { const char *code; const char *sub; } kLangs[] = {
+        { "ar", "arab" }, { "en", "engl" }, { "ku", "kurd" },
+        { "fr", "fren" }, { "es", "span" }, { "tr", "turk" }
+    };
+
     if (type && type[0]) {
-        if (strncasecmp(type, "ar", 2) == 0 || str_icontains(type, "arab") || arabic_contains(type)) {
-            snprintf(lang_out, lang_cap, "ar");
-            return;
-        }
-        if (strncasecmp(type, "en", 2) == 0 || str_icontains(type, "engl")) {
-            snprintf(lang_out, lang_cap, "en");
-            return;
-        }
-        if (strncasecmp(type, "ku", 2) == 0 || str_icontains(type, "kurd")) {
-            snprintf(lang_out, lang_cap, "ku");
-            return;
-        }
-        if (strncasecmp(type, "fr", 2) == 0 || str_icontains(type, "fren")) {
-            snprintf(lang_out, lang_cap, "fr");
-            return;
-        }
-        if (strncasecmp(type, "es", 2) == 0 || str_icontains(type, "span")) {
-            snprintf(lang_out, lang_cap, "es");
-            return;
-        }
-        if (strncasecmp(type, "tr", 2) == 0 || str_icontains(type, "turk")) {
-            snprintf(lang_out, lang_cap, "tr");
-            return;
+        if (arabic_contains(type)) { snprintf(lang_out, lang_cap, "ar"); return; }
+        for (size_t i = 0; i < sizeof(kLangs) / sizeof(kLangs[0]); i++) {
+            if (strncasecmp(type, kLangs[i].code, 2) == 0 || util_str_icontains(type, kLangs[i].sub)) {
+                snprintf(lang_out, lang_cap, "%s", kLangs[i].code);
+                return;
+            }
         }
     }
 
     if (name && name[0]) {
-        if (str_icontains(name, "arab") || arabic_contains(name)) {
-            snprintf(lang_out, lang_cap, "ar");
-            return;
-        }
-        if (str_icontains(name, "engl") || strcasecmp(name, "en") == 0) {
-            snprintf(lang_out, lang_cap, "en");
-            return;
-        }
-        if (str_icontains(name, "kurd")) {
-            snprintf(lang_out, lang_cap, "ku");
-            return;
-        }
-        if (str_icontains(name, "fren")) {
-            snprintf(lang_out, lang_cap, "fr");
-            return;
-        }
-        if (str_icontains(name, "span")) {
-            snprintf(lang_out, lang_cap, "es");
-            return;
-        }
-        if (str_icontains(name, "turk")) {
-            snprintf(lang_out, lang_cap, "tr");
-            return;
+        if (arabic_contains(name)) { snprintf(lang_out, lang_cap, "ar"); return; }
+        if (strcasecmp(name, "en") == 0) { snprintf(lang_out, lang_cap, "en"); return; }
+        for (size_t i = 0; i < sizeof(kLangs) / sizeof(kLangs[0]); i++) {
+            if (util_str_icontains(name, kLangs[i].sub)) {
+                snprintf(lang_out, lang_cap, "%s", kLangs[i].code);
+                return;
+            }
         }
     }
 
     if (url && url[0]) {
-        if (str_icontains(url, "_ar.") || str_icontains(url, ".ar.") ||
-            str_icontains(url, "-ar.") || str_icontains(url, "/ar.")) {
+        if (util_str_icontains(url, "_ar.") || util_str_icontains(url, ".ar.") ||
+            util_str_icontains(url, "-ar.") || util_str_icontains(url, "/ar.")) {
             snprintf(lang_out, lang_cap, "ar");
-        } else if (str_icontains(url, "_en.") || str_icontains(url, ".en.") ||
-                   str_icontains(url, "-en.") || str_icontains(url, "/en.")) {
+        } else if (util_str_icontains(url, "_en.") || util_str_icontains(url, ".en.") ||
+                   util_str_icontains(url, "-en.") || util_str_icontains(url, "/en.")) {
             snprintf(lang_out, lang_cap, "en");
         }
     }
@@ -506,10 +521,10 @@ int catalog_score_sub_track(const char *lang, const char *type, const char *name
         score += 120;
     }
 
-    if ((ext && (str_icontains(ext, "srt") || str_icontains(ext, "vtt"))) ||
-        (url && (str_icontains(url, ".srt") || str_icontains(url, ".vtt")))) {
+    if ((ext && (util_str_icontains(ext, "srt") || util_str_icontains(ext, "vtt"))) ||
+        (url && (util_str_icontains(url, ".srt") || util_str_icontains(url, ".vtt")))) {
         score += 20;
-    } else if ((ext && str_icontains(ext, "ass")) || (url && str_icontains(url, ".ass"))) {
+    } else if ((ext && util_str_icontains(ext, "ass")) || (url && util_str_icontains(url, ".ass"))) {
         score += 10;
     }
     return score;
@@ -542,14 +557,15 @@ int catalog_merge_embedded_sub(EmbeddedSubTrack *tracks, int *count, int max_tra
 
 void catalog_sort_embedded_subs(EmbeddedSubTrack *tracks, int count) {
     if (!tracks || count <= 1) return;
-    for (int i = 0; i < count; i++) {
-        for (int j = i + 1; j < count; j++) {
-            if (tracks[j].score > tracks[i].score) {
-                EmbeddedSubTrack tmp = tracks[i];
-                tracks[i] = tracks[j];
-                tracks[j] = tmp;
-            }
+    /* Stable insertion sort descending by score (small N <= 32) */
+    for (int i = 1; i < count; i++) {
+        EmbeddedSubTrack key = tracks[i];
+        int j = i - 1;
+        while (j >= 0 && tracks[j].score < key.score) {
+            tracks[j + 1] = tracks[j];
+            j--;
         }
+        tracks[j + 1] = key;
     }
 }
 
@@ -563,14 +579,14 @@ int catalog_collect_embedded_subs(const cJSON *info, const char *preferred_lang,
         const cJSON *it = NULL;
         cJSON_ArrayForEach(it, arr) {
             if (!cJSON_IsObject(it)) continue;
-            const char *file = local_json_str(it, "file");
-            if (!file) file = local_json_str(it, "url");
+            const char *file = util_json_str(it, "file");
+            if (!file) file = util_json_str(it, "url");
             if (!file) continue;
 
-            const char *name = local_json_str(it, "name");
-            const char *type = local_json_str(it, "type");
-            const char *ext = local_json_str(it, "extention");
-            if (!ext) ext = local_json_str(it, "extension");
+            const char *name = util_json_str(it, "name");
+            const char *type = util_json_str(it, "type");
+            const char *ext = util_json_str(it, "extention");
+            if (!ext) ext = util_json_str(it, "extension");
 
             char lang[16];
             catalog_infer_sub_lang(type, name, file, lang, sizeof(lang));
@@ -592,13 +608,13 @@ int catalog_collect_embedded_subs(const cJSON *info, const char *preferred_lang,
         }
     }
 
-    const char *ar_legacy = local_json_str(info, "arTranslationFilePath");
+    const char *ar_legacy = util_json_str(info, "arTranslationFilePath");
     if (ar_legacy) {
         int score = catalog_score_sub_track("ar", "ar", "عربي", NULL, ar_legacy, preferred_lang);
         catalog_merge_embedded_sub(out, &count, max_out, ar_legacy, "عربي", "ar", score);
     }
 
-    const char *en_legacy = local_json_str(info, "enTranslationFilePath");
+    const char *en_legacy = util_json_str(info, "enTranslationFilePath");
     if (en_legacy) {
         int score = catalog_score_sub_track("en", "en", "English", NULL, en_legacy, preferred_lang);
         catalog_merge_embedded_sub(out, &count, max_out, en_legacy, "English", "en", score);
@@ -612,24 +628,6 @@ void catalog_collection_free(CollectionItemApi *c) {
     if (!c) return;
     catalog_list_free(&c->inline_items);
     memset(c, 0, sizeof(*c));
-}
-
-static int local_json_int(const cJSON *obj, const char *key, int def_val) {
-    if (!obj || !key) return def_val;
-    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsNumber(it) && isfinite(it->valuedouble)) return (int)it->valuedouble;
-    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) return atoi(it->valuestring);
-    return def_val;
-}
-
-static void local_copy_id(const cJSON *obj, const char *key, char *out, size_t cap) {
-    if (!obj || !key || !out || cap == 0 || out[0]) return;
-    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
-        snprintf(out, cap, "%s", it->valuestring);
-    } else if (cJSON_IsNumber(it) && isfinite(it->valuedouble)) {
-        snprintf(out, cap, "%.0f", it->valuedouble);
-    }
 }
 
 static int normalize_poster_url(const char *raw, char *out, size_t cap) {
@@ -654,7 +652,7 @@ static int normalize_poster_url(const char *raw, char *out, size_t cap) {
     return out[0] != '\0';
 }
 
-static int extract_poster_url(const cJSON *el, char *out, size_t cap) {
+int catalog_extract_poster_url(const cJSON *el, char *out, size_t cap) {
     if (!cJSON_IsObject(el) || !out || cap == 0) return 0;
     out[0] = '\0';
 
@@ -668,7 +666,7 @@ static int extract_poster_url(const cJSON *el, char *out, size_t cap) {
     };
     const int n_direct = (int)(sizeof(direct_keys) / sizeof(direct_keys[0]));
     for (int i = 0; i < n_direct; i++) {
-        const char *v = local_json_str(el, direct_keys[i]);
+        const char *v = util_json_str(el, direct_keys[i]);
         if (v && normalize_poster_url(v, out, cap)) return 1;
     }
 
@@ -682,7 +680,7 @@ static int extract_poster_url(const cJSON *el, char *out, size_t cap) {
         const cJSON *sub = cJSON_GetObjectItemCaseSensitive(el, nested_objs[oi]);
         if (!cJSON_IsObject(sub)) continue;
         for (int ki = 0; ki < n_nkeys; ki++) {
-            const char *v = local_json_str(sub, nested_keys[ki]);
+            const char *v = util_json_str(sub, nested_keys[ki]);
             if (v && normalize_poster_url(v, out, cap)) return 1;
         }
     }
@@ -693,16 +691,16 @@ int catalog_parse_item(const cJSON *el, int default_kind, CatalogItem *out) {
     if (!cJSON_IsObject(el) || !out) return 0;
     memset(out, 0, sizeof(*out));
 
-    local_copy_id(el, "nb", out->id, sizeof(out->id));
-    local_copy_id(el, "video_id", out->id, sizeof(out->id));
-    local_copy_id(el, "id", out->id, sizeof(out->id));
+    util_json_copy_id(el, "nb", out->id, sizeof(out->id));
+    util_json_copy_id(el, "video_id", out->id, sizeof(out->id));
+    util_json_copy_id(el, "id", out->id, sizeof(out->id));
     if (!out->id[0]) return 0;
 
-    const char *c_ar = local_json_str(el, "custom_ar_title");
-    const char *ar   = local_json_str(el, "ar_title");
-    const char *c_en = local_json_str(el, "custom_en_title");
-    const char *en   = local_json_str(el, "en_title");
-    const char *ti   = local_json_str(el, "title");
+    const char *c_ar = util_json_str(el, "custom_ar_title");
+    const char *ar   = util_json_str(el, "ar_title");
+    const char *c_en = util_json_str(el, "custom_en_title");
+    const char *en   = util_json_str(el, "en_title");
+    const char *ti   = util_json_str(el, "title");
 
     const char *display_ar = ar ? ar : c_ar;
     const char *display_en = en ? en : c_en;
@@ -722,11 +720,11 @@ int catalog_parse_item(const cJSON *el, int default_kind, CatalogItem *out) {
         snprintf(out->alt_title, sizeof(out->alt_title), "%s", alt);
     }
 
-    const char *yr = local_json_str(el, "year");
+    const char *yr = util_json_str(el, "year");
     if (yr) {
         snprintf(out->year, sizeof(out->year), "%s", yr);
     } else {
-        int yv = local_json_int(el, "year", 0);
+        int yv = util_json_int(el, "year", 0);
         if (yv > 0) snprintf(out->year, sizeof(out->year), "%d", yv);
     }
 
@@ -739,14 +737,14 @@ int catalog_parse_item(const cJSON *el, int default_kind, CatalogItem *out) {
         snprintf(out->stars, sizeof(out->stars), "%.1f", st->valuedouble);
     }
 
-    extract_poster_url(el, out->poster_url, sizeof(out->poster_url));
+    catalog_extract_poster_url(el, out->poster_url, sizeof(out->poster_url));
 
-    int kind = local_json_int(el, "kind", default_kind);
+    int kind = util_json_int(el, "kind", default_kind);
     if (kind != 1 && kind != 2) kind = (default_kind == 2) ? 2 : 1;
     out->kind = kind;
-    out->season_num = local_json_int(el, "season", 0);
-    out->episode_num = local_json_int(el, "episodeNummer", 0);
-    if (out->episode_num <= 0) out->episode_num = local_json_int(el, "episodeNumber", 0);
+    out->season_num = util_json_int(el, "season", 0);
+    out->episode_num = util_json_int(el, "episodeNummer", 0);
+    if (out->episode_num <= 0) out->episode_num = util_json_int(el, "episodeNumber", 0);
     return 1;
 }
 
@@ -791,25 +789,25 @@ int catalog_parse_collections(const cJSON *root, CollectionItemApi *out, int max
         catalog_list_init(&c->inline_items);
         c->inline_items.has_more = 0;
 
-        local_copy_id(el, "id", c->id, sizeof(c->id));
-        local_copy_id(el, "nb", c->id, sizeof(c->id));
-        local_copy_id(el, "groupsID", c->groups_id, sizeof(c->groups_id));
-        local_copy_id(el, "groups_id", c->groups_id, sizeof(c->groups_id));
+        util_json_copy_id(el, "id", c->id, sizeof(c->id));
+        util_json_copy_id(el, "nb", c->id, sizeof(c->id));
+        util_json_copy_id(el, "groupsID", c->groups_id, sizeof(c->groups_id));
+        util_json_copy_id(el, "groups_id", c->groups_id, sizeof(c->groups_id));
         if (!c->id[0] && c->groups_id[0]) {
             snprintf(c->id, sizeof(c->id), "%s", c->groups_id);
         }
 
-        const char *dn = local_json_str(el, "display_name");
-        if (!dn) dn = local_json_str(el, "title");
-        if (!dn) dn = local_json_str(el, "ar_title");
-        if (!dn) dn = local_json_str(el, "en_title");
+        const char *dn = util_json_str(el, "display_name");
+        if (!dn) dn = util_json_str(el, "title");
+        if (!dn) dn = util_json_str(el, "ar_title");
+        if (!dn) dn = util_json_str(el, "en_title");
         if (!c->id[0] || !dn) {
             catalog_collection_free(c);
             continue;
         }
         snprintf(c->title, sizeof(c->title), "%s", dn);
 
-        extract_poster_url(el, c->poster_url, sizeof(c->poster_url));
+        catalog_extract_poster_url(el, c->poster_url, sizeof(c->poster_url));
 
         const cJSON *content = cJSON_GetObjectItemCaseSensitive(el, "content");
         if (cJSON_IsArray(content)) {
@@ -836,9 +834,9 @@ int catalog_parse_statuspage_degraded(const cJSON *root, char *comp_name_out, si
     const cJSON *el = NULL;
     cJSON_ArrayForEach(el, comps) {
         if (!cJSON_IsObject(el)) continue;
-        const char *st = local_json_str(el, "status");
+        const char *st = util_json_str(el, "status");
         if (st && strcasecmp(st, "operational") != 0) {
-            const char *nm = local_json_str(el, "name");
+            const char *nm = util_json_str(el, "name");
             if (comp_name_out && cap > 0) {
                 snprintf(comp_name_out, cap, "%s", nm ? nm : "service");
             }

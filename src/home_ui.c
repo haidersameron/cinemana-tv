@@ -2,6 +2,7 @@
 #include "player_ui.h"
 #include "arabic.h"
 #include "ui_fx.h"
+#include "util.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -10,7 +11,7 @@
 #include <string.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.1.2"
+#define CINEMANA_VERSION "1.2.0"
 #endif
 
 static const SDL_Color COL_BRAND_RED   = { 199,  21,  11, 255 }; /* #C7150B */
@@ -75,205 +76,8 @@ static const SDL_Color COL_SHADOW      = {   0,   0,   0, 115 };
 #define SD_STAFF_Y      382
 #define SD_STAFF_H      52
 
-static float clampf01(float v) {
-    if (v < 0.0f) return 0.0f;
-    if (v > 1.0f) return 1.0f;
-    return v;
-}
-
-static Uint8 clamp_u8(int v) {
-    if (v < 0) return 0;
-    if (v > 255) return 255;
-    return (Uint8)v;
-}
-
-static int pt_in(int x, int y, SDL_Rect r) {
-    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
-}
-
-static SDL_Rect scale_rect_c(SDL_Rect r, float scale) {
-    int nw = (int)roundf((float)r.w * scale);
-    int nh = (int)roundf((float)r.h * scale);
-    SDL_Rect out = { r.x - (nw - r.w) / 2, r.y - (nh - r.h) / 2, nw, nh };
-    return out;
-}
-
-static SDL_Rect intersect_rect(SDL_Rect a, SDL_Rect b) {
-    int x0 = a.x > b.x ? a.x : b.x;
-    int y0 = a.y > b.y ? a.y : b.y;
-    int x1 = (a.x + a.w) < (b.x + b.w) ? (a.x + a.w) : (b.x + b.w);
-    int y1 = (a.y + a.h) < (b.y + b.h) ? (a.y + a.h) : (b.y + b.h);
-    SDL_Rect out = { x0, y0, x1 > x0 ? (x1 - x0) : 0, y1 > y0 ? (y1 - y0) : 0 };
-    return out;
-}
-
-/* ============================================================================
- * Anti-Aliased SDF Icons (Zero DrawLine/DrawPoint)
- * ============================================================================ */
-typedef enum {
-    HUI_ICON_HOME = 0,
-    HUI_ICON_SEARCH,
-    HUI_ICON_SETTINGS,
-    HUI_ICON_PLAY,
-    HUI_ICON_CLEAR,
-    HUI_ICON_BACK,
-    HUI_ICON_STAR,
-    HUI_ICON_COUNT
-} HuiIconId;
-
-static struct {
-    SDL_Renderer *ren;
-    SDL_Texture *icons[HUI_ICON_COUNT];
-} g_hgfx = {0};
-
 void hui_gfx_shutdown(void) {
-    for (int i = 0; i < HUI_ICON_COUNT; i++) {
-        if (g_hgfx.icons[i]) SDL_DestroyTexture(g_hgfx.icons[i]);
-    }
-    memset(&g_hgfx, 0, sizeof(g_hgfx));
     ui_fx_shutdown();
-}
-
-static void hgfx_ensure(SDL_Renderer *ren) {
-    if (g_hgfx.ren != ren) {
-        for (int i = 0; i < HUI_ICON_COUNT; i++) {
-            if (g_hgfx.icons[i]) SDL_DestroyTexture(g_hgfx.icons[i]);
-            g_hgfx.icons[i] = NULL;
-        }
-        g_hgfx.ren = ren;
-    }
-}
-
-static SDL_Texture *make_tex_rgba(SDL_Renderer *ren, const uint32_t *px, int w, int h) {
-    SDL_Texture *t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
-                                       SDL_TEXTUREACCESS_STATIC, w, h);
-    if (t) {
-        SDL_UpdateTexture(t, NULL, px, w * (int)sizeof(uint32_t));
-        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-    }
-    return t;
-}
-
-static float h_sd_seg(float px, float py, float ax, float ay, float bx, float by) {
-    float pax = px - ax, pay = py - ay;
-    float bax = bx - ax, bay = by - ay;
-    float denom = bax * bax + bay * bay;
-    float h = (denom > 1e-6f) ? clampf01((pax * bax + pay * bay) / denom) : 0.0f;
-    float dx = pax - bax * h;
-    float dy = pay - bay * h;
-    return sqrtf(dx * dx + dy * dy);
-}
-
-static float h_sd_tri(float px, float py,
-                      float x0, float y0, float x1, float y1, float x2, float y2) {
-    float d0 = h_sd_seg(px, py, x0, y0, x1, y1);
-    float d1 = h_sd_seg(px, py, x1, y1, x2, y2);
-    float d2 = h_sd_seg(px, py, x2, y2, x0, y0);
-    float d = d0 < d1 ? d0 : d1;
-    if (d2 < d) d = d2;
-    float c0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
-    float c1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
-    float c2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2);
-    int inside = ((c0 >= 0.0f && c1 >= 0.0f && c2 >= 0.0f) ||
-                  (c0 <= 0.0f && c1 <= 0.0f && c2 <= 0.0f));
-    return inside ? -d : d;
-}
-
-static float eval_hui_icon(HuiIconId id, float x, float y) {
-    const float sw = 0.08f;
-    switch (id) {
-        case HUI_ICON_HOME: {
-            float r1 = h_sd_seg(x, y, -0.60f, -0.04f, 0.0f, -0.60f) - sw;
-            float r2 = h_sd_seg(x, y,  0.60f, -0.04f, 0.0f, -0.60f) - sw;
-            float w1 = h_sd_seg(x, y, -0.42f, -0.16f, -0.42f, 0.56f) - sw;
-            float w2 = h_sd_seg(x, y,  0.42f, -0.16f,  0.42f, 0.56f) - sw;
-            float b  = h_sd_seg(x, y, -0.42f,  0.56f,  0.42f, 0.56f) - sw;
-            float d = r1 < r2 ? r1 : r2;
-            if (w1 < d) d = w1;
-            if (w2 < d) d = w2;
-            if (b  < d) d = b;
-            return d;
-        }
-        case HUI_ICON_SEARCH: {
-            float ring = fabsf(sqrtf((x + 0.14f) * (x + 0.14f) + (y + 0.14f) * (y + 0.14f)) - 0.40f) - sw;
-            float hdl = h_sd_seg(x, y, 0.16f, 0.16f, 0.58f, 0.58f) - sw;
-            return ring < hdl ? ring : hdl;
-        }
-        case HUI_ICON_SETTINGS: {
-            float r = sqrtf(x * x + y * y);
-            float d = fabsf(r - 0.36f) - 0.11f;
-            for (int i = 0; i < 8; i++) {
-                float a = (float)i * 0.78539816f;
-                float tx = cosf(a) * 0.56f;
-                float ty = sinf(a) * 0.56f;
-                float td = sqrtf((x - tx) * (x - tx) + (y - ty) * (y - ty)) - 0.105f;
-                if (td < d) d = td;
-            }
-            return d;
-        }
-        case HUI_ICON_PLAY:
-            return h_sd_tri(x, y, -0.34f, -0.56f, 0.58f, 0.0f, -0.34f, 0.56f) - 0.05f;
-        case HUI_ICON_CLEAR: {
-            float d1 = h_sd_seg(x, y, -0.44f, -0.44f, 0.44f, 0.44f) - sw;
-            float d2 = h_sd_seg(x, y,  0.44f, -0.44f, -0.44f, 0.44f) - sw;
-            return d1 < d2 ? d1 : d2;
-        }
-        case HUI_ICON_BACK: {
-            float d1 = h_sd_seg(x, y, -0.50f, 0.0f, 0.52f, 0.0f) - sw;
-            float d2 = h_sd_seg(x, y, -0.50f, 0.0f, 0.0f, -0.44f) - sw;
-            float d3 = h_sd_seg(x, y, -0.50f, 0.0f, 0.0f,  0.44f) - sw;
-            float d = d1 < d2 ? d1 : d2;
-            return d < d3 ? d : d3;
-        }
-        case HUI_ICON_STAR: {
-            const float R = 0.72f, r = 0.30f;
-            float d = 10.0f;
-            for (int i = 0; i < 5; i++) {
-                float a0 = -1.5707963f + (float)i * 1.2566371f;
-                float am = a0 - 0.62831853f;
-                float ap = a0 + 0.62831853f;
-                float ox = cosf(a0) * R, oy = sinf(a0) * R;
-                float lx = cosf(am) * r, ly = sinf(am) * r;
-                float rx = cosf(ap) * r, ry = sinf(ap) * r;
-                float d1 = h_sd_tri(x, y, 0.0f, 0.0f, lx, ly, ox, oy);
-                float d2 = h_sd_tri(x, y, 0.0f, 0.0f, ox, oy, rx, ry);
-                if (d1 < d) d = d1;
-                if (d2 < d) d = d2;
-            }
-            return d - 0.02f;
-        }
-        default:
-            return 1.0f;
-    }
-}
-
-static void draw_hui_icon(SDL_Renderer *ren, HuiIconId id, int cx, int cy, int sz, SDL_Color col) {
-    hgfx_ensure(ren);
-    if (!g_hgfx.icons[id]) {
-        const int tsz = 88;
-        float half = (float)tsz * 0.5f;
-        uint32_t *px = (uint32_t *)calloc((size_t)tsz * (size_t)tsz, sizeof(uint32_t));
-        if (px) {
-            for (int y = 0; y < tsz; y++) {
-                float ny = (((float)y + 0.5f) - half) / half;
-                for (int x = 0; x < tsz; x++) {
-                    float nx = (((float)x + 0.5f) - half) / half;
-                    float cov = clampf01(0.5f - eval_hui_icon(id, nx, ny) * half);
-                    if (cov > 0.002f) {
-                        uint8_t a = (uint8_t)roundf(cov * 255.0f);
-                        px[y * tsz + x] = ((uint32_t)a << 24) | 0x00FFFFFFU;
-                    }
-                }
-            }
-            g_hgfx.icons[id] = make_tex_rgba(ren, px, tsz, tsz);
-            free(px);
-        }
-    }
-    if (!g_hgfx.icons[id]) return;
-    SDL_SetTextureColorMod(g_hgfx.icons[id], col.r, col.g, col.b);
-    SDL_SetTextureAlphaMod(g_hgfx.icons[id], col.a);
-    SDL_Rect dst = { cx - sz / 2, cy - sz / 2, sz, sz };
-    SDL_RenderCopy(ren, g_hgfx.icons[id], NULL, &dst);
 }
 
 /* ============================================================================
@@ -300,7 +104,7 @@ int hui_sidebar_index_for_screen(HuiScreen s) {
 
 int hui_sidebar_width(float expand) {
     (void)expand;
-    return 0; /* Left vertical sidebar replaced by floating glass top bar */
+    return 0;
 }
 
 SDL_Rect hui_topbar_brand_rect(void) {
@@ -316,19 +120,16 @@ SDL_Rect hui_topbar_center_rect(void) {
 SDL_Rect hui_sidebar_item_rect(int idx, float expand) {
     (void)expand;
     if (idx == 0) {
-        /* Center capsule right tab: الرئيسية */
         SDL_Rect r = { TB_CENTER_X + TB_TAB_PAD + TB_TAB_W + TB_TAB_GAP,
                        TB_CENTER_Y + TB_TAB_PAD, TB_TAB_W, TB_TAB_H };
         return r;
     }
     if (idx == 1) {
-        /* Center capsule left tab: البحث */
         SDL_Rect r = { TB_CENTER_X + TB_TAB_PAD,
                        TB_CENTER_Y + TB_TAB_PAD, TB_TAB_W, TB_TAB_H };
         return r;
     }
     if (idx == 2) {
-        /* Top-left circular Settings capsule */
         SDL_Rect r = { TB_SET_X, TB_SET_Y, TB_SET_W, TB_SET_H };
         return r;
     }
@@ -338,28 +139,28 @@ SDL_Rect hui_sidebar_item_rect(int idx, float expand) {
 
 int hui_hit_test_sidebar(int mx, int my, float expand) {
     for (int i = 0; i < HUI_SIDEBAR_COUNT; i++) {
-        if (pt_in(mx, my, hui_sidebar_item_rect(i, expand))) return i;
+        if (util_pt_in(mx, my, hui_sidebar_item_rect(i, expand))) return i;
     }
     return -1;
 }
 
 int hui_hit_test_topbar_brand(int mx, int my) {
-    return pt_in(mx, my, hui_topbar_brand_rect());
+    return util_pt_in(mx, my, hui_topbar_brand_rect());
 }
 
 /* ============================================================================
- * Unfold Home Screen Geometry (Zero-Jitter RTL Carousel)
+ * Unfold Home Screen Geometry (O(C) Running-Cursor Zero-Jitter RTL Carousel)
  * ============================================================================ */
-static float unfold_row_title_h(float uk) {
-    return (float)UF_TITLE_H_MIN + (float)(UF_TITLE_H_MAX - UF_TITLE_H_MIN) * clampf01(uk);
+static inline float unfold_row_title_h(float uk) {
+    return (float)UF_TITLE_H_MIN + (float)(UF_TITLE_H_MAX - UF_TITLE_H_MIN) * util_clampf01(uk);
 }
 
-static float unfold_row_card_h(float uk) {
-    return (float)UF_CH + (float)(UF_SH - UF_CH) * clampf01(uk);
+static inline float unfold_row_card_h(float uk) {
+    return (float)UF_CH + (float)(UF_SH - UF_CH) * util_clampf01(uk);
 }
 
-static float unfold_row_block_h(float uk) {
-    uk = clampf01(uk);
+static inline float unfold_row_block_h(float uk) {
+    uk = util_clampf01(uk);
     float bot = (float)UF_ROW_BOT_MIN + (float)(UF_ROW_BOT_MAX - UF_ROW_BOT_MIN) * uk;
     return unfold_row_title_h(uk) + unfold_row_card_h(uk) + bot;
 }
@@ -372,6 +173,46 @@ static float unfold_row_top_y(const HuiModel *m, int row) {
     return y;
 }
 
+typedef struct {
+    float uk;
+    float fc;
+    float bw;
+    float bh;
+    float gap;
+    float cards_y;
+    float right_cursor;
+} UnfoldRowGeom;
+
+static void unfold_row_geom_init(const HuiModel *m, int row, float title_y, UnfoldRowGeom *g) {
+    g->uk = util_clampf01(m->home_row_uk[row]);
+    g->fc = m->home_row_fc[row];
+    g->bw = (float)UF_CW + (float)(UF_SW - UF_CW) * g->uk;
+    g->bh = unfold_row_card_h(g->uk);
+    g->gap = (float)UF_CGAP + (float)(UF_SGAP - UF_CGAP) * g->uk;
+    g->cards_y = title_y + unfold_row_title_h(g->uk);
+    if (row == m->home_stage_row && fabsf(m->home_nudge_y) > 0.01f) {
+        g->cards_y += m->home_nudge_y;
+    }
+    g->right_cursor = (float)(CONTENT_X + CONTENT_W) + m->home_row_scroll[row];
+    if (row == m->home_stage_row && fabsf(m->home_nudge_x) > 0.01f) {
+        g->right_cursor += m->home_nudge_x;
+    }
+}
+
+static inline SDL_Rect unfold_row_next_rect(UnfoldRowGeom *g, int col, float *out_u) {
+    float u = ui_unfold_open_factor(col, g->fc, g->uk);
+    float wi = g->bw + (float)(UF_UW - UF_SW) * u;
+    SDL_Rect r = {
+        (int)roundf(g->right_cursor - wi),
+        (int)roundf(g->cards_y),
+        (int)roundf(wi),
+        (int)roundf(g->bh)
+    };
+    g->right_cursor -= (wi + g->gap);
+    if (out_u) *out_u = u;
+    return r;
+}
+
 SDL_Rect hui_unfold_card_rect(const HuiModel *m, int row, int col) {
     SDL_Rect zero = { 0, 0, 0, 0 };
     if (!m || row < 0 || row >= m->home_row_count || row >= HUI_MAX_HOME_ROWS) return zero;
@@ -379,38 +220,14 @@ SDL_Rect hui_unfold_card_rect(const HuiModel *m, int row, int col) {
     int total_c = rv->count + (rv->has_more ? 1 : 0);
     if (col < 0 || col >= total_c) return zero;
 
-    float uk = clampf01(m->home_row_uk[row]);
-    float fc = m->home_row_fc[row];
-    float bw = (float)UF_CW + (float)(UF_SW - UF_CW) * uk;
-    float bh = unfold_row_card_h(uk);
-    float gap = (float)UF_CGAP + (float)(UF_SGAP - UF_CGAP) * uk;
-
-    float title_y = unfold_row_top_y(m, row);
-    float cards_y = title_y + unfold_row_title_h(uk);
-    if (row == m->home_stage_row && fabsf(m->home_nudge_y) > 0.01f) {
-        cards_y += m->home_nudge_y;
+    UnfoldRowGeom g;
+    unfold_row_geom_init(m, row, unfold_row_top_y(m, row), &g);
+    for (int i = 0; i < col; i++) {
+        float u = ui_unfold_open_factor(i, g.fc, g.uk);
+        float wi = g.bw + (float)(UF_UW - UF_SW) * u;
+        g.right_cursor -= (wi + g.gap);
     }
-
-    float right_cursor = (float)(CONTENT_X + CONTENT_W) + m->home_row_scroll[row];
-    if (row == m->home_stage_row && fabsf(m->home_nudge_x) > 0.01f) {
-        right_cursor += m->home_nudge_x;
-    }
-
-    for (int i = 0; i <= col; i++) {
-        float u = ui_unfold_open_factor(i, fc, uk);
-        float wi = bw + (float)(UF_UW - UF_SW) * u;
-        if (i == col) {
-            SDL_Rect r = {
-                (int)roundf(right_cursor - wi),
-                (int)roundf(cards_y),
-                (int)roundf(wi),
-                (int)roundf(bh)
-            };
-            return r;
-        }
-        right_cursor -= (wi + gap);
-    }
-    return zero;
+    return unfold_row_next_rect(&g, col, NULL);
 }
 
 int hui_unfold_carry_col(const HuiModel *m, int from_row, int from_col, int to_row) {
@@ -422,10 +239,13 @@ int hui_unfold_carry_col(const HuiModel *m, int from_row, int from_col, int to_r
     SDL_Rect src_r = hui_unfold_card_rect(m, from_row, from_col);
     int target_cx = (src_r.w > 0) ? (src_r.x + src_r.w / 2) : (CONTENT_X + CONTENT_W - 200);
 
+    UnfoldRowGeom g;
+    unfold_row_geom_init(m, to_row, unfold_row_top_y(m, to_row), &g);
+
     int best_c = 0;
     int best_dist = 10000000;
     for (int c = 0; c < total_to; c++) {
-        SDL_Rect cr = hui_unfold_card_rect(m, to_row, c);
+        SDL_Rect cr = unfold_row_next_rect(&g, c, NULL);
         int cx = cr.x + cr.w / 2;
         int d = abs(cx - target_cx);
         if (d < best_dist) {
@@ -474,25 +294,30 @@ float hui_home_target_row_scroll_x(int col, int count) {
 
 int hui_hit_test_home_row_card(const HuiModel *m, int mx, int my, int *out_row, int *out_col) {
     if (!m || my < UF_CLIP_TOP || mx < CONTENT_X || mx > CONTENT_X + CONTENT_W) return 0;
+    float row_y = (float)UF_STAGE_TITLE_Y - m->home_scroll_y;
     for (int r = 0; r < m->home_row_count && r < HUI_MAX_HOME_ROWS; r++) {
+        float uk = util_clampf01(m->home_row_uk[r]);
+        float block_h = unfold_row_block_h(uk);
         const HuiRowView *rv = &m->home_rows[r];
         int total_c = rv->count + (rv->has_more ? 1 : 0);
-        if (total_c <= 0) continue;
 
-        float uk = clampf01(m->home_row_uk[r]);
-        float cards_y = unfold_row_top_y(m, r) + unfold_row_title_h(uk);
-        float bh = unfold_row_card_h(uk);
-        if ((float)my < cards_y || (float)my > cards_y + bh) continue;
-
-        for (int c = 0; c < total_c; c++) {
-            SDL_Rect cr = hui_unfold_card_rect(m, r, c);
-            if (cr.x + cr.w < CONTENT_X || cr.x > CONTENT_X + CONTENT_W) continue;
-            if (pt_in(mx, my, cr)) {
-                if (out_row) *out_row = r;
-                if (out_col) *out_col = c;
-                return 1;
+        if (total_c > 0) {
+            UnfoldRowGeom g;
+            unfold_row_geom_init(m, r, row_y, &g);
+            if ((float)my >= g.cards_y && (float)my <= g.cards_y + g.bh) {
+                for (int c = 0; c < total_c; c++) {
+                    SDL_Rect cr = unfold_row_next_rect(&g, c, NULL);
+                    if (cr.x + cr.w < CONTENT_X) break; /* remaining cards are further left */
+                    if (cr.x > CONTENT_X + CONTENT_W) continue;
+                    if (util_pt_in(mx, my, cr)) {
+                        if (out_row) *out_row = r;
+                        if (out_col) *out_col = c;
+                        return 1;
+                    }
+                }
             }
         }
+        row_y += block_h;
     }
     return 0;
 }
@@ -570,7 +395,7 @@ static int hit_test_grid_common(int count, float scroll_y, int top_y, int mx, in
         int y = top_y + row * (GRID_CARD_H + GRID_GAP_Y) - (int)roundf(scroll_y);
         if (y + GRID_CARD_H < top_y || y > 1080) continue;
         SDL_Rect cr = { x, y, GRID_CARD_W, GRID_CARD_H };
-        if (pt_in(mx, my, cr)) return i;
+        if (util_pt_in(mx, my, cr)) return i;
     }
     return -1;
 }
@@ -587,7 +412,7 @@ int hui_hit_test_search_grid(const HuiModel *m, int mx, int my) {
 
 int hui_hit_test_settings(int mx, int my) {
     for (int i = 0; i < 4; i++) {
-        if (pt_in(mx, my, hui_settings_row_rect(i))) return i;
+        if (util_pt_in(mx, my, hui_settings_row_rect(i))) return i;
     }
     return -1;
 }
@@ -601,7 +426,7 @@ int hui_hit_test_sd_episodes(const HuiModel *m, int mx, int my) {
         int y = SD_EP_TOP_Y + row * (SD_EP_H + SD_EP_GAP_Y) - (int)roundf(m->sd_scroll_y);
         if (y + SD_EP_H < SD_EP_TOP_Y || y > 1080) continue;
         SDL_Rect r = { x, y, SD_EP_W, SD_EP_H };
-        if (pt_in(mx, my, r)) return i;
+        if (util_pt_in(mx, my, r)) return i;
     }
     return -1;
 }
@@ -620,9 +445,9 @@ static int sd_recs_header_y(const HuiModel *m) {
 int hui_hit_test_sd_staff(const HuiModel *m, int mx, int my) {
     if (!m || m->sd_staff_count <= 0) return -1;
     SDL_Rect clip = { 398, SD_STAFF_Y - 6, 1920 - 112 - 398 + 8, SD_STAFF_H + 12 };
-    if (!pt_in(mx, my, clip)) return -1;
+    if (!util_pt_in(mx, my, clip)) return -1;
     for (int i = 0; i < m->sd_staff_count; i++) {
-        if (pt_in(mx, my, hui_sd_staff_chip_rect(i, m->sd_staff_scroll_x))) return i;
+        if (util_pt_in(mx, my, hui_sd_staff_chip_rect(i, m->sd_staff_scroll_x))) return i;
     }
     return -1;
 }
@@ -637,7 +462,7 @@ int hui_hit_test_sd_recs(const HuiModel *m, int mx, int my) {
         int x = 96 + i * (SD_REC_W + SD_REC_GAP) - (int)roundf(m->sd_rec_scroll_x);
         if (x + SD_REC_W < 80 || x > 1920) continue;
         SDL_Rect r = { x, cards_y, SD_REC_W, SD_REC_H };
-        if (pt_in(mx, my, r)) return i;
+        if (util_pt_in(mx, my, r)) return i;
     }
     return -1;
 }
@@ -766,6 +591,15 @@ static Uint8 card_tex_alpha(const HuiCardView *item) {
     return (item && item->tex_alpha > 0) ? item->tex_alpha : 255;
 }
 
+/* Single SDL_RenderCopy: posters have anti-aliased rounded corners baked into alpha */
+static void draw_poster_tex(SDL_Renderer *ren, SDL_Texture *tex, SDL_Rect r, Uint8 alpha) {
+    if (!ren || !tex || r.w <= 0 || r.h <= 0 || alpha == 0) return;
+    SDL_SetTextureColorMod(tex, 255, 255, 255);
+    SDL_SetTextureAlphaMod(tex, alpha);
+    SDL_RenderCopy(ren, tex, NULL, &r);
+}
+
+/* 5-slice rounded clip used ONLY for the single active expanded Unfold unit backdrop */
 static void build_rounded_slices(SDL_Rect r, int rad, SDL_Rect slices[5]) {
     if (rad < 2) rad = 2;
     if (rad > r.w / 2) rad = r.w / 2;
@@ -781,34 +615,18 @@ static void build_rounded_slices(SDL_Rect r, int rad, SDL_Rect slices[5]) {
     slices[4] = (SDL_Rect){ r.x + rad, r.y + r.h - m,   r.w - rad * 2, m - 2 };
 }
 
-static void draw_rounded_tex_clipped(SDL_Renderer *ren, SDL_Texture *tex, SDL_Rect r,
-                                     int rad, Uint8 alpha, const SDL_Rect *outer_clip) {
-    if (!ren || !tex || r.w <= 4 || r.h <= 4 || alpha == 0) return;
-    SDL_Rect slices[5];
-    build_rounded_slices(r, rad, slices);
-    SDL_SetTextureColorMod(tex, 255, 255, 255);
-    SDL_SetTextureAlphaMod(tex, alpha);
-    for (int i = 0; i < 5; i++) {
-        SDL_Rect sc = outer_clip ? intersect_rect(slices[i], *outer_clip) : slices[i];
-        if (sc.w <= 0 || sc.h <= 0) continue;
-        SDL_RenderSetClipRect(ren, &sc);
-        SDL_RenderCopy(ren, tex, NULL, &r);
-    }
-    SDL_RenderSetClipRect(ren, outer_clip);
-}
-
 static void draw_rating_pill(SDL_Renderer *ren, TextEngine *te, SDL_Rect r,
                              const char *stars, Uint8 alpha) {
     if (!ren || !te || !stars || !stars[0] || alpha == 0) return;
     int rad = r.h / 2;
-    Uint8 bg_a = clamp_u8((int)roundf(44.0f * ((float)alpha / 255.0f)));
-    Uint8 rim_a = clamp_u8((int)roundf(115.0f * ((float)alpha / 255.0f)));
+    Uint8 bg_a = util_clamp_u8((int)roundf(44.0f * ((float)alpha / 255.0f)));
+    Uint8 rim_a = util_clamp_u8((int)roundf(115.0f * ((float)alpha / 255.0f)));
     ui_fill_rounded_rect(ren, r, rad, (SDL_Color){ 250, 204, 21, bg_a });
     ui_stroke_rounded_rect(ren, r, rad, 1, (SDL_Color){ 250, 204, 21, rim_a });
     int icon_sz = (r.h >= 38) ? 20 : 17;
     int font_sz = (r.h >= 38) ? 22 : 19;
-    draw_hui_icon(ren, HUI_ICON_STAR, r.x + r.w - (icon_sz / 2 + 12), r.y + r.h / 2,
-                  icon_sz, (SDL_Color){ 250, 204, 21, alpha });
+    ui_fx_draw_icon(ren, UI_ICON_STAR, r.x + r.w - (icon_sz / 2 + 12), r.y + r.h / 2,
+                    icon_sz, (SDL_Color){ 250, 204, 21, alpha });
     text_draw_mid_w(te, stars, r.x + (r.w - icon_sz - 14) / 2 + 4, r.y + r.h / 2,
                     font_sz, TEXT_WEIGHT_BOLD, (SDL_Color){ 255, 255, 255, alpha },
                     TEXT_ALIGN_CENTER, r.w - icon_sz - 16, 0);
@@ -816,9 +634,8 @@ static void draw_rating_pill(SDL_Renderer *ren, TextEngine *te, SDL_Rect r,
 
 static void draw_poster_card(SDL_Renderer *ren, TextEngine *te,
                              const HuiCardView *item, SDL_Rect base_r,
-                             int focused, int show_progress,
-                             SDL_Color amb, const SDL_Rect *outer_clip) {
-    SDL_Rect r = focused ? scale_rect_c(base_r, 1.07f) : base_r;
+                             int focused, int show_progress, SDL_Color amb) {
+    SDL_Rect r = focused ? util_scale_rect_c(base_r, 1.07f) : base_r;
     const int rad = 16;
 
     if (focused) {
@@ -833,24 +650,14 @@ static void draw_poster_card(SDL_Renderer *ren, TextEngine *te,
     ui_fill_rounded_rect(ren, r, rad, (SDL_Color){ 255, 255, 255, 16 });
 
     if (item && item->tex) {
-        draw_rounded_tex_clipped(ren, item->tex, r, rad, card_tex_alpha(item), outer_clip);
+        draw_poster_tex(ren, item->tex, r, card_tex_alpha(item));
     }
 
-    /* Smooth bottom 34% vertical scrim clipped strictly inside rounded card slices */
+    /* Smooth bottom 34% vertical rounded scrim (zero SDL_RenderSetClipRect flushes) */
     int scrim_h = (int)roundf((float)r.h * 0.34f);
     if (scrim_h < 78) scrim_h = 78;
     if (scrim_h > r.h) scrim_h = r.h;
-    SDL_Rect scrim_r = { r.x, r.y + r.h - scrim_h, r.w, scrim_h };
-    SDL_Rect slices[5];
-    build_rounded_slices(r, rad, slices);
-    for (int si = 2; si < 5; si++) {
-        SDL_Rect sc = intersect_rect(slices[si], scrim_r);
-        if (outer_clip) sc = intersect_rect(sc, *outer_clip);
-        if (sc.w <= 0 || sc.h <= 0) continue;
-        SDL_RenderSetClipRect(ren, &sc);
-        ui_fx_draw_vscrim(ren, scrim_r, (SDL_Color){ 12, 13, 18, 232 }, 0);
-    }
-    SDL_RenderSetClipRect(ren, outer_clip);
+    ui_fx_draw_rounded_bottom_scrim(ren, r, rad, scrim_h, (SDL_Color){ 12, 13, 18, 232 });
 
     /* Top-right compact dark glass type pill (Series / Collection) */
     if (item && (item->kind == 2 || item->kind == 3)) {
@@ -896,7 +703,7 @@ static void draw_error_with_retry(SDL_Renderer *ren, TextEngine *te,
                     CONTENT_X + CONTENT_W / 2, 480, 30, TEXT_WEIGHT_BOLD,
                     amb, TEXT_ALIGN_CENTER, CONTENT_W - 80, 0);
     SDL_Rect rb = hui_retry_btn_rect();
-    SDL_Rect r = focused ? scale_rect_c(rb, 1.06f) : rb;
+    SDL_Rect r = focused ? util_scale_rect_c(rb, 1.06f) : rb;
     if (focused) {
         ui_fx_draw_focus_pill(ren, r, 40, amb, 1.0f, 1.0f);
     } else {
@@ -911,8 +718,7 @@ static void draw_error_with_retry(SDL_Renderer *ren, TextEngine *te,
  * ============================================================================ */
 static void draw_unfold_compact_card(SDL_Renderer *ren, TextEngine *te,
                                      const HuiCardView *item, SDL_Rect r,
-                                     int hovered_ring, int show_progress, int is_show_more,
-                                     SDL_Rect stage_clip) {
+                                     int hovered_ring, int show_progress, int is_show_more) {
     if (hovered_ring) {
         SDL_Rect sh = { r.x - 6, r.y + 10, r.w + 12, r.h + 8 };
         ui_fill_rounded_rect(ren, sh, 18, COL_SHADOW);
@@ -927,7 +733,7 @@ static void draw_unfold_compact_card(SDL_Renderer *ren, TextEngine *te,
                         TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_CENTER, r.w - 16, 0);
     } else if (item && item->tex) {
         ui_fill_rounded_rect(ren, r, 14, (SDL_Color){ 255, 255, 255, 16 });
-        draw_rounded_tex_clipped(ren, item->tex, r, 14, card_tex_alpha(item), &stage_clip);
+        draw_poster_tex(ren, item->tex, r, card_tex_alpha(item));
         ui_stroke_rounded_rect(ren, r, 14, 1, (SDL_Color){ 255, 255, 255, 34 });
 
         if (item->kind == 2 || item->kind == 3) {
@@ -976,14 +782,14 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
         ui_fill_rounded_rect(ren, sh, rad + 4, (SDL_Color){ 0, 0, 0, 128 });
     }
 
-    SDL_Rect unit_clip = intersect_rect(r, row_clip);
+    SDL_Rect unit_clip = util_intersect_rect(r, row_clip);
     if (unit_clip.w <= 0 || unit_clip.h <= 0) return;
 
     /* Smooth anti-aliased rounded base shell first (eliminates square corner bleed) */
     SDL_Color shell_bg = {
-        clamp_u8(16 + (int)(amb.r * 0.14f)),
-        clamp_u8(18 + (int)(amb.g * 0.14f)),
-        clamp_u8(24 + (int)(amb.b * 0.14f)),
+        util_clamp_u8(16 + (int)(amb.r * 0.14f)),
+        util_clamp_u8(18 + (int)(amb.g * 0.14f)),
+        util_clamp_u8(24 + (int)(amb.b * 0.14f)),
         240
     };
     ui_fill_rounded_rect(ren, r, rad, shell_bg);
@@ -1002,17 +808,17 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
     if (melt_w > 190) melt_w = 190;
     SDL_Rect melt_r = { r.x + info_w, r.y, melt_w, r.h };
     SDL_Color melt_col = {
-        clamp_u8(14 + (int)(amb.r * 0.10f)),
-        clamp_u8(15 + (int)(amb.g * 0.10f)),
-        clamp_u8(20 + (int)(amb.b * 0.10f)),
+        util_clamp_u8(14 + (int)(amb.r * 0.10f)),
+        util_clamp_u8(15 + (int)(amb.g * 0.10f)),
+        util_clamp_u8(20 + (int)(amb.b * 0.10f)),
         215
     };
 
-    /* Clip frost_tex, dark/ambient overlays, art tint, and melt ramp inside 5 rounded slices */
+    /* Clip frost_tex, dark/ambient overlays, art tint, and melt ramp for the single active unit */
     SDL_Rect rslices[5];
     build_rounded_slices(r, rad, rslices);
     for (int si = 0; si < 5; si++) {
-        SDL_Rect sc = intersect_rect(rslices[si], row_clip);
+        SDL_Rect sc = util_intersect_rect(rslices[si], row_clip);
         if (sc.w <= 0 || sc.h <= 0) continue;
         SDL_RenderSetClipRect(ren, &sc);
 
@@ -1037,7 +843,7 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
     }
 
     /* Inner inset clip for sharp poster & info typography/action badge */
-    SDL_Rect inner_clip = intersect_rect((SDL_Rect){ r.x + 6, r.y + 6, r.w - 12, r.h - 12 }, row_clip);
+    SDL_Rect inner_clip = util_intersect_rect((SDL_Rect){ r.x + 6, r.y + 6, r.w - 12, r.h - 12 }, row_clip);
     if (inner_clip.w > 0 && inner_clip.h > 0) {
         SDL_RenderSetClipRect(ren, &inner_clip);
     }
@@ -1059,9 +865,9 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
             SDL_Rect psh = { px - 6, py + 8, pw + 12, ph + 6 };
             ui_fill_rounded_rect(ren, psh, 16, (SDL_Color){ 0, 0, 0, 120 });
             SDL_Rect pr = { px, py, pw, ph };
-            ui_fill_rounded_rect(ren, pr, 10, (SDL_Color){ 255, 255, 255, 16 });
-            draw_rounded_tex_clipped(ren, item->tex, pr, 10, card_tex_alpha(item), &inner_clip);
-            ui_stroke_rounded_rect(ren, pr, 10, 1, (SDL_Color){ 255, 255, 255, 48 });
+            ui_fill_rounded_rect(ren, pr, 14, (SDL_Color){ 255, 255, 255, 16 });
+            draw_poster_tex(ren, item->tex, pr, card_tex_alpha(item));
+            ui_stroke_rounded_rect(ren, pr, 14, 1, (SDL_Color){ 255, 255, 255, 48 });
         }
     } else if (is_show_more && art_w > 80) {
         text_draw_mid_w(te, "+", art_r.x + art_r.w / 2, art_r.y + art_r.h / 2, 110,
@@ -1069,11 +875,11 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
     }
 
     /* 4. Info Panel Typography & Action Badge (fade in smoothly as card unfolds) */
-    float info_alpha_f = clampf01((u - 0.35f) / 0.50f);
+    float info_alpha_f = util_clampf01((u - 0.35f) / 0.50f);
     if (info_alpha_f > 0.02f && info_w >= 260) {
-        Uint8 ta = clamp_u8((int)roundf(255.0f * info_alpha_f));
-        Uint8 sub_a = clamp_u8((int)roundf(212.0f * info_alpha_f));
-        Uint8 syn_a = clamp_u8((int)roundf(196.0f * info_alpha_f));
+        Uint8 ta = util_clamp_u8((int)roundf(255.0f * info_alpha_f));
+        Uint8 sub_a = util_clamp_u8((int)roundf(212.0f * info_alpha_f));
+        Uint8 syn_a = util_clamp_u8((int)roundf(196.0f * info_alpha_f));
         int rx = r.x + info_w - 24;
         int tw = info_w - 48;
 
@@ -1139,11 +945,11 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
 
             int badge_w = 216;
             SDL_Rect br = { rx - badge_w, badge_y, badge_w, 46 };
-            SDL_Color bbg = { amb.r, amb.g, amb.b, clamp_u8((int)roundf(225.0f * info_alpha_f)) };
+            SDL_Color bbg = { amb.r, amb.g, amb.b, util_clamp_u8((int)roundf(225.0f * info_alpha_f)) };
             ui_fill_rounded_rect(ren, br, 23, bbg);
-            ui_stroke_rounded_rect(ren, br, 23, 1, (SDL_Color){ 255, 255, 255, clamp_u8((int)roundf(110.0f * info_alpha_f)) });
-            draw_hui_icon(ren, HUI_ICON_PLAY, br.x + 28, br.y + br.h / 2, 22,
-                          (SDL_Color){ 255, 255, 255, ta });
+            ui_stroke_rounded_rect(ren, br, 23, 1, (SDL_Color){ 255, 255, 255, util_clamp_u8((int)roundf(110.0f * info_alpha_f)) });
+            ui_fx_draw_icon(ren, UI_ICON_PLAY, br.x + 28, br.y + br.h / 2, 22,
+                            (SDL_Color){ 255, 255, 255, ta });
             text_draw_mid_w(te, badge_lbl, br.x + br.w - 22, br.y + br.h / 2, 24,
                             TEXT_WEIGHT_BOLD, (SDL_Color){ 255, 255, 255, ta },
                             TEXT_ALIGN_RIGHT, br.w - 58, 0);
@@ -1153,7 +959,7 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
                 int pbw = (br.x - 18) - pbx;
                 if (pbw >= 64) {
                     SDL_Rect pbg = { pbx, br.y + br.h / 2 - 4, pbw, 8 };
-                    ui_fill_rounded_rect(ren, pbg, 4, (SDL_Color){ 255, 255, 255, clamp_u8((int)roundf(44.0f * info_alpha_f)) });
+                    ui_fill_rounded_rect(ren, pbg, 4, (SDL_Color){ 255, 255, 255, util_clamp_u8((int)roundf(44.0f * info_alpha_f)) });
                     int fw = (pbg.w * item->progress_percent) / 100;
                     if (fw < 10) fw = 10;
                     if (fw > pbg.w) fw = pbg.w;
@@ -1209,21 +1015,23 @@ static void render_home_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel
         return;
     }
 
+    /* Running vertical cursor O(R) + running horizontal cursor O(C) per visible row */
+    float row_y = (float)UF_STAGE_TITLE_Y - m->home_scroll_y;
     for (int r = 0; r < m->home_row_count && r < HUI_MAX_HOME_ROWS; r++) {
+        float uk = util_clampf01(m->home_row_uk[r]);
+        float block_h = unfold_row_block_h(uk);
+        float title_y = row_y;
+        row_y += block_h;
+
         const HuiRowView *rv = &m->home_rows[r];
         int total_c = rv->count + (rv->has_more ? 1 : 0);
         if (total_c <= 0) continue;
-
-        float uk = clampf01(m->home_row_uk[r]);
-        float fc = m->home_row_fc[r];
-        float title_y = unfold_row_top_y(m, r);
-        float block_h = unfold_row_block_h(uk);
         if (title_y + block_h < (float)(UF_CLIP_TOP - 24) || title_y > 1110.0f) continue;
 
         /* Row Header Title (30px Bold 100% white on stage row; 26px 60% white on compact rows) */
         int is_stage = (r == m->home_stage_row);
         int title_px = 26 + (int)roundf(4.0f * uk);
-        Uint8 title_a = clamp_u8((int)roundf(153.0f + 102.0f * uk));
+        Uint8 title_a = util_clamp_u8((int)roundf(153.0f + 102.0f * uk));
         text_draw_w(te, rv->title ? rv->title : "",
                     CONTENT_X + CONTENT_W, (int)roundf(title_y) + 2, title_px,
                     (uk > 0.45f) ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
@@ -1237,7 +1045,7 @@ static void render_home_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel
             if (cur_idx >= total_c) cur_idx = total_c - 1;
             char cnt_buf[32];
             snprintf(cnt_buf, sizeof(cnt_buf), "%d / %d", cur_idx + 1, total_c);
-            Uint8 ca = clamp_u8((int)roundf(128.0f * uk));
+            Uint8 ca = util_clamp_u8((int)roundf(128.0f * uk));
             text_draw_w(te, cnt_buf, CONTENT_X, (int)roundf(title_y) + 6, 24,
                         TEXT_WEIGHT_MEDIUM, (SDL_Color){ 255, 255, 255, ca },
                         TEXT_ALIGN_LEFT, 160, 0);
@@ -1246,27 +1054,50 @@ static void render_home_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel
         int foc_c = (!m->sidebar_focused && !m->home_ptr_hold && is_stage) ? m->home_col[r] : -1;
         int ptr_c = (!m->sidebar_focused && m->home_ptr_hold && m->home_ptr_row == r) ? m->home_ptr_col : -1;
 
-        /* Two-pass draw so focused/hovered card always renders above neighbors */
-        for (int pass = 0; pass < 2; pass++) {
-            for (int c = 0; c < total_c; c++) {
-                int is_top = (c == foc_c || c == ptr_c);
-                if ((pass == 0 && is_top) || (pass == 1 && !is_top)) continue;
+        /* Single O(C) pass; defer focused/hovered cards (at most 2) so they always render on top */
+        struct { int c; SDL_Rect cr; float u; } deferred[2];
+        int deferred_n = 0;
 
-                SDL_Rect cr = hui_unfold_card_rect(m, r, c);
-                if (cr.x + cr.w < CONTENT_X - 48 || cr.x > CONTENT_X + CONTENT_W + 48) continue;
+        UnfoldRowGeom geom;
+        unfold_row_geom_init(m, r, title_y, &geom);
+        for (int c = 0; c < total_c; c++) {
+            float u = 0.0f;
+            SDL_Rect cr = unfold_row_next_rect(&geom, c, &u);
+            if (cr.x + cr.w < CONTENT_X - 48) break; /* remaining cards are further left */
+            if (cr.x > CONTENT_X + CONTENT_W + 48) continue;
 
-                int is_more = (rv->has_more && c == rv->count);
-                const HuiCardView *cv = (!is_more && rv->items && c < rv->count) ? &rv->items[c] : NULL;
-                int show_prog = rv->show_progress || (cv && cv->progress_percent > 0);
-                float u = ui_unfold_open_factor(c, fc, uk);
+            if ((c == foc_c || c == ptr_c) && deferred_n < 2) {
+                deferred[deferred_n].c = c;
+                deferred[deferred_n].cr = cr;
+                deferred[deferred_n].u = u;
+                deferred_n++;
+                continue;
+            }
 
-                if (u >= 0.02f) {
-                    draw_unfold_expanded_unit(ren, te, m, cv, cr, u, (c == foc_c),
-                                              show_prog, is_more, stage_clip);
-                } else {
-                    draw_unfold_compact_card(ren, te, cv, cr, (c == ptr_c || c == foc_c),
-                                             show_prog, is_more, stage_clip);
-                }
+            int is_more = (rv->has_more && c == rv->count);
+            const HuiCardView *cv = (!is_more && rv->items && c < rv->count) ? &rv->items[c] : NULL;
+            int show_prog = rv->show_progress || (cv && cv->progress_percent > 0);
+            if (u >= 0.02f) {
+                draw_unfold_expanded_unit(ren, te, m, cv, cr, u, 0,
+                                          show_prog, is_more, stage_clip);
+            } else {
+                draw_unfold_compact_card(ren, te, cv, cr, 0, show_prog, is_more);
+            }
+        }
+
+        for (int d = 0; d < deferred_n; d++) {
+            int c = deferred[d].c;
+            SDL_Rect cr = deferred[d].cr;
+            float u = deferred[d].u;
+            int is_more = (rv->has_more && c == rv->count);
+            const HuiCardView *cv = (!is_more && rv->items && c < rv->count) ? &rv->items[c] : NULL;
+            int show_prog = rv->show_progress || (cv && cv->progress_percent > 0);
+            if (u >= 0.02f) {
+                draw_unfold_expanded_unit(ren, te, m, cv, cr, u, (c == foc_c),
+                                          show_prog, is_more, stage_clip);
+            } else {
+                draw_unfold_compact_card(ren, te, cv, cr, (c == ptr_c || c == foc_c),
+                                         show_prog, is_more);
             }
         }
     }
@@ -1303,7 +1134,7 @@ static void render_infinite_grid(SDL_Renderer *ren, TextEngine *te,
                 int y = top_y + row * (GRID_CARD_H + GRID_GAP_Y) - (int)roundf(scroll_y);
                 if (y + GRID_CARD_H < top_y - 40 || y > 1120) continue;
                 SDL_Rect cr = { x, y, GRID_CARD_W, GRID_CARD_H };
-                draw_poster_card(ren, te, &items[i], cr, is_foc, items[i].progress_percent > 0, amb, &clip);
+                draw_poster_card(ren, te, &items[i], cr, is_foc, items[i].progress_percent > 0, amb);
             }
         }
         int total_rows = (count + GRID_COLS - 1) / GRID_COLS;
@@ -1350,7 +1181,7 @@ static void render_browse_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
     if (m->grid_show_back) {
         SDL_Rect br = hui_grid_back_rect();
         ui_fx_draw_glass_pill(ren, br, 34, 0.90f, amb, 0.0f);
-        draw_hui_icon(ren, HUI_ICON_BACK, br.x + 38, br.y + br.h / 2, 30, COL_WHITE);
+        ui_fx_draw_icon(ren, UI_ICON_BACK, br.x + 38, br.y + br.h / 2, 30, COL_WHITE);
         text_draw_mid_w(te, "رجوع", br.x + br.w - 28, br.y + br.h / 2, 28,
                         TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, br.w - 72, 0);
     }
@@ -1382,7 +1213,7 @@ static void render_search_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
         ui_stroke_rounded_rect(ren, in_r, 24, 3, in_foc ? COL_WHITE : amb);
     }
 
-    draw_hui_icon(ren, HUI_ICON_SEARCH, in_r.x + in_r.w - 44, in_r.y + in_r.h / 2, 34, COL_WHITE);
+    ui_fx_draw_icon(ren, UI_ICON_SEARCH, in_r.x + in_r.w - 44, in_r.y + in_r.h / 2, 34, COL_WHITE);
 
     char display_q[320] = "";
     int has_q = (m->search_query && m->search_query[0]) ||
@@ -1406,13 +1237,13 @@ static void render_search_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
     }
 
     SDL_Rect cl_base = hui_search_clear_rect();
-    SDL_Rect cl_r = cl_foc ? scale_rect_c(cl_base, 1.06f) : cl_base;
+    SDL_Rect cl_r = cl_foc ? util_scale_rect_c(cl_base, 1.06f) : cl_base;
     if (cl_foc) {
         ui_fx_draw_focus_pill(ren, cl_r, 42, amb, 1.0f, 1.0f);
     } else {
         ui_fx_draw_glass_pill(ren, cl_r, 42, 0.90f, amb, 0.0f);
     }
-    draw_hui_icon(ren, HUI_ICON_CLEAR, cl_r.x + cl_r.w - 38, cl_r.y + cl_r.h / 2, 28, COL_WHITE);
+    ui_fx_draw_icon(ren, UI_ICON_CLEAR, cl_r.x + cl_r.w - 38, cl_r.y + cl_r.h / 2, 28, COL_WHITE);
     text_draw_mid_w(te, "مسح", cl_r.x + cl_r.w - 72, cl_r.y + cl_r.h / 2,
                     30, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, cl_r.w - 84, 0);
 
@@ -1421,7 +1252,7 @@ static void render_search_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
         SDL_Rect fb = hui_search_filter_rect(f);
         int foc = (!m->sidebar_focused && m->search_zone == 1 && m->search_sub_col == f);
         int active = ((int)m->search_filter == f);
-        SDL_Rect r = foc ? scale_rect_c(fb, 1.06f) : fb;
+        SDL_Rect r = foc ? util_scale_rect_c(fb, 1.06f) : fb;
         if (foc) {
             ui_fx_draw_focus_pill(ren, r, 36, amb, 1.0f, 1.0f);
         } else {
@@ -1476,7 +1307,7 @@ static void render_sd_recs_row(SDL_Renderer *ren, TextEngine *te,
     }
     int cards_y = hdr_y + 46;
     SDL_Rect rec_clip = { 72, cards_y - 24, 1920 - 144, SD_REC_H + 48 };
-    SDL_Rect eff_clip = outer_clip ? intersect_rect(rec_clip, *outer_clip) : rec_clip;
+    SDL_Rect eff_clip = outer_clip ? util_intersect_rect(rec_clip, *outer_clip) : rec_clip;
     if (eff_clip.w <= 0 || eff_clip.h <= 0) return;
     SDL_RenderSetClipRect(ren, &eff_clip);
 
@@ -1489,7 +1320,7 @@ static void render_sd_recs_row(SDL_Renderer *ren, TextEngine *te,
             if (x + SD_REC_W < 72 || x > 1940) continue;
             SDL_Rect cr = { x, cards_y, SD_REC_W, SD_REC_H };
             draw_poster_card(ren, te, &m->sd_recs[i], cr, is_foc,
-                             m->sd_recs[i].progress_percent > 0, amb, &eff_clip);
+                             m->sd_recs[i].progress_percent > 0, amb);
         }
     }
     SDL_RenderSetClipRect(ren, outer_clip);
@@ -1514,14 +1345,14 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
     /* Zone 0: Liquid-Glass Back Button (80x80) */
     SDL_Rect back_b = hui_sd_back_rect();
     int back_foc = (m->sd_zone == 0);
-    SDL_Rect back_r = back_foc ? scale_rect_c(back_b, 1.08f) : back_b;
+    SDL_Rect back_r = back_foc ? util_scale_rect_c(back_b, 1.08f) : back_b;
     if (back_foc) {
         ui_fx_draw_focus_pill(ren, back_r, 44, amb, 1.0f, 1.0f);
     } else {
         ui_fx_draw_glass_pill(ren, back_b, 40, 0.88f, amb, 0.0f);
     }
-    draw_hui_icon(ren, HUI_ICON_BACK, back_r.x + back_r.w / 2, back_r.y + back_r.h / 2,
-                  38, COL_WHITE);
+    ui_fx_draw_icon(ren, UI_ICON_BACK, back_r.x + back_r.w / 2, back_r.y + back_r.h / 2,
+                    38, COL_WHITE);
 
     /* Frameless Rounded Poster (112, 152, 248x372, r = 16) */
     SDL_Rect pframe = { 112, 152, 248, 372 };
@@ -1529,7 +1360,7 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
     ui_fill_rounded_rect(ren, psh, 20, (SDL_Color){ 0, 0, 0, 132 });
     ui_fill_rounded_rect(ren, pframe, 16, (SDL_Color){ 255, 255, 255, 16 });
     if (m->sd_series.tex) {
-        draw_rounded_tex_clipped(ren, m->sd_series.tex, pframe, 16, card_tex_alpha(&m->sd_series), NULL);
+        draw_poster_tex(ren, m->sd_series.tex, pframe, card_tex_alpha(&m->sd_series));
     }
     ui_stroke_rounded_rect(ren, pframe, 16, 1, (SDL_Color){ 255, 255, 255, 52 });
 
@@ -1583,9 +1414,9 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
 
     if (m->sd_genres && m->sd_genres[0]) {
         SDL_Color genre_col = {
-            clamp_u8((int)roundf((float)amb.r * 0.55f + 255.0f * 0.45f)),
-            clamp_u8((int)roundf((float)amb.g * 0.55f + 255.0f * 0.45f)),
-            clamp_u8((int)roundf((float)amb.b * 0.55f + 255.0f * 0.45f)),
+            util_clamp_u8((int)roundf((float)amb.r * 0.55f + 255.0f * 0.45f)),
+            util_clamp_u8((int)roundf((float)amb.g * 0.55f + 255.0f * 0.45f)),
+            util_clamp_u8((int)roundf((float)amb.b * 0.55f + 255.0f * 0.45f)),
             255
         };
         text_draw_w(te, m->sd_genres, info_right, 186, 26, TEXT_WEIGHT_MEDIUM,
@@ -1611,7 +1442,7 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
             SDL_Rect base_r = hui_sd_staff_chip_rect(i, m->sd_staff_scroll_x);
             if (base_r.x + base_r.w < info_left - 24 || base_r.x > info_right + 24) continue;
             int foc = (m->sd_zone == 2 && m->sd_staff_sel == i);
-            SDL_Rect r = foc ? scale_rect_c(base_r, 1.04f) : base_r;
+            SDL_Rect r = foc ? util_scale_rect_c(base_r, 1.04f) : base_r;
             if (foc) {
                 ui_fx_draw_focus_pill(ren, r, 26, amb, 1.0f, 1.0f);
             } else {
@@ -1643,7 +1474,7 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
     /* Zone 1: Liquid-Glass Primary Play CTA (380x80 at y = 456, r = 40) */
     SDL_Rect play_b = hui_sd_play_rect();
     int play_foc = (m->sd_zone == 1);
-    SDL_Rect play_r = play_foc ? scale_rect_c(play_b, 1.06f) : play_b;
+    SDL_Rect play_r = play_foc ? util_scale_rect_c(play_b, 1.06f) : play_b;
     if (play_foc) {
         ui_fx_draw_focus_pill(ren, play_r, 40, amb, 1.0f, 1.0f);
     } else {
@@ -1651,7 +1482,7 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
         ui_fill_rounded_rect(ren, play_r, 40, (SDL_Color){ amb.r, amb.g, amb.b, 86 });
         ui_stroke_rounded_rect(ren, play_r, 40, 1, (SDL_Color){ 255, 255, 255, 96 });
     }
-    draw_hui_icon(ren, HUI_ICON_PLAY, play_r.x + 48, play_r.y + play_r.h / 2, 34, COL_WHITE);
+    ui_fx_draw_icon(ren, UI_ICON_PLAY, play_r.x + 48, play_r.y + play_r.h / 2, 34, COL_WHITE);
     const char *plbl = (m->sd_play_label && m->sd_play_label[0])
         ? m->sd_play_label : (is_series ? "تشغيل الحلقة 1" : "تشغيل الآن");
     text_draw_mid_w(te, plbl, play_r.x + play_r.w - 30, play_r.y + play_r.h / 2, 32,
@@ -1699,7 +1530,7 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
         if (base_r.x + base_r.w < 60 || base_r.x > 1940) continue;
         int foc = (m->sd_zone == 3 && m->sd_active_season_idx == s);
         int active = (m->sd_active_season_idx == s);
-        SDL_Rect r = foc ? scale_rect_c(base_r, 1.06f) : base_r;
+        SDL_Rect r = foc ? util_scale_rect_c(base_r, 1.06f) : base_r;
         if (foc) {
             ui_fx_draw_focus_pill(ren, r, 34, amb, 1.0f, 1.0f);
         } else {
@@ -1734,7 +1565,7 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
                 if (y + SD_EP_H < SD_EP_TOP_Y - 30 || y > 1100) continue;
 
                 SDL_Rect base_r = { x, y, SD_EP_W, SD_EP_H };
-                SDL_Rect r = is_foc ? scale_rect_c(base_r, 1.05f) : base_r;
+                SDL_Rect r = is_foc ? util_scale_rect_c(base_r, 1.05f) : base_r;
                 ui_fx_draw_glass_pill(ren, r, 18, is_foc ? 1.18f : 0.88f, amb, 0.0f);
                 if (is_foc) {
                     ui_fill_rounded_rect(ren, r, 18, (SDL_Color){ amb.r, amb.g, amb.b, 56 });
@@ -1743,8 +1574,8 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
 
                 const HuiCardView *ep = &m->sd_episodes[i];
                 SDL_Color sub = is_foc ? (SDL_Color){ 255, 255, 255, 224 } : COL_TEXT_SUB;
-                draw_hui_icon(ren, HUI_ICON_PLAY, r.x + 42, r.y + r.h / 2, 32,
-                              is_foc ? COL_WHITE : amb);
+                ui_fx_draw_icon(ren, UI_ICON_PLAY, r.x + 42, r.y + r.h / 2, 32,
+                                is_foc ? COL_WHITE : amb);
 
                 char ep_lbl[64];
                 snprintf(ep_lbl, sizeof(ep_lbl), "الحلقة %d",
@@ -1798,7 +1629,7 @@ static void render_settings_screen(SDL_Renderer *ren, TextEngine *te, const HuiM
     for (int i = 0; i < 4; i++) {
         SDL_Rect base_r = hui_settings_row_rect(i);
         int foc = (!m->sidebar_focused && m->settings_sel == i);
-        SDL_Rect r = foc ? scale_rect_c(base_r, 1.03f) : base_r;
+        SDL_Rect r = foc ? util_scale_rect_c(base_r, 1.03f) : base_r;
         if (foc) {
             ui_fx_draw_focus_pill(ren, r, 24, amb, 1.0f, 1.0f);
         } else {
@@ -1813,7 +1644,7 @@ static void render_settings_screen(SDL_Renderer *ren, TextEngine *te, const HuiM
     ui_fx_draw_glass_pill(ren, info_r, 24, 0.85f, amb, 0.0f);
     char info[256];
     snprintf(info, sizeof(info),
-             "Cinemana C (v" CINEMANA_VERSION " Origin Glass)  |  %dx%d->%dx%d  |  RAM: %.1fMB  |  Tex: %d (%.1fMB)  |  %.0f FPS",
+             "Cinemana C (v" CINEMANA_VERSION " Console Mode)  |  %dx%d->%dx%d  |  RAM: %.1fMB  |  Tex: %d (%.1fMB)  |  %.0f FPS",
              m->win_w, m->win_h, m->out_w, m->out_h, m->rss_mb, m->tex_count, m->tex_mb, m->fps);
     text_draw_mid_w(te, info, info_r.x + info_r.w / 2, info_r.y + info_r.h / 2, 26,
                     TEXT_WEIGHT_REGULAR, COL_TEXT_SUB, TEXT_ALIGN_CENTER, info_r.w - 48, 0);
@@ -1870,7 +1701,7 @@ static void render_topbar(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) 
         ui_fx_draw_focus_pill(ren, pill, 31, amb, sx, sy);
     }
 
-    static const HuiIconId tab_icons[2] = { HUI_ICON_HOME, HUI_ICON_SEARCH };
+    static const UiIconId tab_icons[2] = { UI_ICON_HOME, UI_ICON_SEARCH };
     static const char *const tab_labels[2] = { "الرئيسية", "البحث" };
     SDL_Rect tabs[2] = { t0, t1 };
 
@@ -1879,7 +1710,7 @@ static void render_topbar(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) 
         int active = (hui_sidebar_screen_for_index(i) == m->active_screen);
         SDL_Color fg = (foc || active) ? COL_WHITE : (SDL_Color){ 255, 255, 255, 184 };
         int cy = tabs[i].y + tabs[i].h / 2;
-        draw_hui_icon(ren, tab_icons[i], tabs[i].x + tabs[i].w - 36, cy, 28, fg);
+        ui_fx_draw_icon(ren, tab_icons[i], tabs[i].x + tabs[i].w - 36, cy, 28, fg);
         text_draw_mid_w(te, tab_labels[i], tabs[i].x + tabs[i].w - 64, cy, 28,
                         (foc || active) ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_REGULAR,
                         fg, TEXT_ALIGN_RIGHT, tabs[i].w - 80, 0);
@@ -1907,13 +1738,13 @@ static void render_topbar(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) 
         }
     }
 
-    float sk = clampf01(m->topbar_settings_k);
+    float sk = util_clampf01(m->topbar_settings_k);
     if (set_foc || set_act) {
         if (sk < 0.01f) sk = 1.0f;
     }
     int icon_sz = (int)roundf(34.0f + 5.0f * sk); /* 34px -> 39px (+14%) */
     SDL_Color icon_col = (set_foc || set_act) ? COL_WHITE : (SDL_Color){ 255, 255, 255, 199 };
-    draw_hui_icon(ren, HUI_ICON_SETTINGS, sr.x + sr.w / 2, sr.y + sr.h / 2, icon_sz, icon_col);
+    ui_fx_draw_icon(ren, UI_ICON_SETTINGS, sr.x + sr.w / 2, sr.y + sr.h / 2, icon_sz, icon_col);
 }
 
 void hui_render(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) {

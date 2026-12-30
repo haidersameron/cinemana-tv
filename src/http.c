@@ -2,20 +2,24 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.1.2"
+#define CINEMANA_VERSION "1.2.0"
 #endif
 
 /* Minimal libcurl ABI constants (stable across libcurl.so.4 and libcurl.so.5) */
 typedef void CURL;
+typedef void CURLSH;
 typedef struct curl_slist curl_slist;
 typedef size_t (*curl_write_cb)(char *ptr, size_t size, size_t nmemb, void *userdata);
-typedef int (*curl_progress_cb)(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow);
+typedef int (*curl_xferinfo_cb)(void *clientp, int64_t dltotal, int64_t dlnow, int64_t ultotal, int64_t ulnow);
+typedef void (*curl_lock_cb)(CURL *handle, int data, int access, void *userptr);
+typedef void (*curl_unlock_cb)(CURL *handle, int data, void *userptr);
 
 enum {
     CURL_GLOBAL_DEFAULT_VAL = 3,
@@ -26,7 +30,6 @@ enum {
     CURLOPT_HTTPHEADER_VAL = 10023,
     CURLOPT_WRITEFUNCTION_VAL = 20011,
     CURLOPT_NOPROGRESS_VAL = 43,
-    CURLOPT_PROGRESSFUNCTION_VAL = 20056,
     CURLOPT_POST_VAL = 47,
     CURLOPT_FOLLOWLOCATION_VAL = 52,
     CURLOPT_POSTFIELDSIZE_VAL = 60,
@@ -36,6 +39,8 @@ enum {
     CURLOPT_SSL_VERIFYPEER_VAL = 64,
     CURLOPT_SSL_VERIFYHOST_VAL = 81,
     CURLOPT_NOSIGNAL_VAL = 99,
+    CURLOPT_SHARE_VAL = 10100,
+    CURLOPT_TCP_NODELAY_VAL = 121,
     CURLOPT_TIMEOUT_MS_VAL = 155,
     CURLOPT_CONNECTTIMEOUT_MS_VAL = 156,
     CURLOPT_PROTOCOLS_VAL = 181,
@@ -43,13 +48,22 @@ enum {
     CURLPROTO_HTTP_VAL = 1,
     CURLPROTO_HTTPS_VAL = 2,
     CURLOPT_TCP_KEEPALIVE_VAL = 213,
+    CURLOPT_XFERINFOFUNCTION_VAL = 20219,
     CURLOPT_CAINFO_VAL = 10065,
     CURLOPT_ACCEPT_ENCODING_VAL = 10102,
     CURLINFO_RESPONSE_CODE_VAL = 0x200002,
-    CURLE_OK_VAL = 0
+    CURLE_OK_VAL = 0,
+
+    /* CURLSH constants for DNS & TLS session ticket sharing across pooled connections */
+    CURLSHOPT_SHARE_VAL = 1,
+    CURLSHOPT_LOCKFUNC_VAL = 3,
+    CURLSHOPT_UNLOCKFUNC_VAL = 4,
+    CURL_LOCK_DATA_DNS_VAL = 3,
+    CURL_LOCK_DATA_SSL_SESSION_VAL = 4
 };
 
-#define HTTP_POOL_SIZE 10
+/* Console Mode: 16 persistent pooled connections sharing DNS & TLS session tickets */
+#define HTTP_POOL_SIZE 16
 
 static void *g_curl_handle = NULL;
 static int (*p_global_init)(long) = NULL;
@@ -63,8 +77,18 @@ static int (*p_easy_getinfo)(CURL *, int, ...) = NULL;
 static const char *(*p_easy_strerror)(int) = NULL;
 static curl_slist *(*p_slist_append)(curl_slist *, const char *) = NULL;
 static void (*p_slist_free_all)(curl_slist *) = NULL;
+static CURLSH *(*p_share_init)(void) = NULL;
+static int (*p_share_setopt)(CURLSH *, int, ...) = NULL;
+static int (*p_share_cleanup)(CURLSH *) = NULL;
 
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_share_locks[8] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
+};
+static CURLSH *g_share = NULL;
 static CURL *g_pool[HTTP_POOL_SIZE];
 static int g_pool_count = 0;
 static int g_active_requests = 0;
@@ -79,7 +103,18 @@ typedef struct {
     int overflow;
 } MemBuf;
 
-static int abort_on_shutdown_cb(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow) {
+static void share_lock_cb(CURL *handle, int data, int access, void *userptr) {
+    (void)handle; (void)access; (void)userptr;
+    pthread_mutex_lock(&g_share_locks[(unsigned)data & 7u]);
+}
+
+static void share_unlock_cb(CURL *handle, int data, void *userptr) {
+    (void)handle; (void)userptr;
+    pthread_mutex_unlock(&g_share_locks[(unsigned)data & 7u]);
+}
+
+static int abort_on_shutdown_xfer_cb(void *clientp, int64_t dltotal, int64_t dlnow,
+                                     int64_t ultotal, int64_t ulnow) {
     (void)clientp; (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
     return __atomic_load_n(&g_http_shutting_down, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
@@ -112,9 +147,10 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
     return n;
 }
 
-static CURL *pool_acquire(char *ca_out, size_t ca_cap) {
+static CURL *pool_acquire(char *ca_out, size_t ca_cap, CURLSH **share_out) {
     CURL *c = NULL;
     if (ca_out && ca_cap > 0) ca_out[0] = '\0';
+    if (share_out) *share_out = NULL;
     pthread_mutex_lock(&g_pool_lock);
     if (g_http_shutting_down || !g_curl_handle) {
         pthread_mutex_unlock(&g_pool_lock);
@@ -123,6 +159,7 @@ static CURL *pool_acquire(char *ca_out, size_t ca_cap) {
     if (ca_out && ca_cap > 0 && g_ca_path[0]) {
         snprintf(ca_out, ca_cap, "%s", g_ca_path);
     }
+    if (share_out) *share_out = g_share;
     g_active_requests++;
     if (g_pool_count > 0) {
         c = g_pool[--g_pool_count];
@@ -174,13 +211,12 @@ int http_global_init(const char *ca_bundle_path) {
         pthread_mutex_unlock(&g_pool_lock);
         return 1;
     }
-    /* Try libcurl.so.5 first (shipped on webOS 5 TVs), then libcurl.so.4 */
     const char *candidates[] = { "libcurl.so.5", "libcurl.so.4", "libcurl.so", NULL };
     for (int i = 0; candidates[i]; i++) {
         g_curl_handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
         if (g_curl_handle) {
-            fprintf(stderr, "[http] loaded %s (CA=%s)\n",
-                    candidates[i], g_ca_path[0] ? g_ca_path : "system-default");
+            fprintf(stderr, "[http] loaded %s (pool=%d, CA=%s)\n",
+                    candidates[i], HTTP_POOL_SIZE, g_ca_path[0] ? g_ca_path : "system-default");
             break;
         }
     }
@@ -201,6 +237,9 @@ int http_global_init(const char *ca_bundle_path) {
     *(void **)(&p_easy_strerror) = dlsym(g_curl_handle, "curl_easy_strerror");
     *(void **)(&p_slist_append) = dlsym(g_curl_handle, "curl_slist_append");
     *(void **)(&p_slist_free_all) = dlsym(g_curl_handle, "curl_slist_free_all");
+    *(void **)(&p_share_init) = dlsym(g_curl_handle, "curl_share_init");
+    *(void **)(&p_share_setopt) = dlsym(g_curl_handle, "curl_share_setopt");
+    *(void **)(&p_share_cleanup) = dlsym(g_curl_handle, "curl_share_cleanup");
 
     if (!p_easy_init || !p_easy_cleanup || !p_easy_setopt || !p_easy_perform || !p_easy_getinfo) {
         fprintf(stderr, "[http] missing required libcurl symbols\n");
@@ -210,6 +249,17 @@ int http_global_init(const char *ca_bundle_path) {
         return 0;
     }
     if (p_global_init) p_global_init(CURL_GLOBAL_DEFAULT_VAL);
+
+    /* Create CURLSH to share DNS cache and TLS session tickets across all pooled handles */
+    if (p_share_init && p_share_setopt && p_share_cleanup) {
+        g_share = p_share_init();
+        if (g_share) {
+            p_share_setopt(g_share, CURLSHOPT_LOCKFUNC_VAL, (curl_lock_cb)share_lock_cb);
+            p_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC_VAL, (curl_unlock_cb)share_unlock_cb);
+            p_share_setopt(g_share, CURLSHOPT_SHARE_VAL, (long)CURL_LOCK_DATA_DNS_VAL);
+            p_share_setopt(g_share, CURLSHOPT_SHARE_VAL, (long)CURL_LOCK_DATA_SSL_SESSION_VAL);
+        }
+    }
     pthread_mutex_unlock(&g_pool_lock);
     return 1;
 }
@@ -230,10 +280,12 @@ void http_global_cleanup(void) {
     }
     g_pool_count = 0;
     int busy = g_active_requests;
+    CURLSH *sh = (busy == 0) ? g_share : NULL;
+    if (busy == 0) g_share = NULL;
     pthread_mutex_unlock(&g_pool_lock);
 
-    /* Never dlclose libcurl if a detached background thread is still inside curl_easy_perform */
     if (busy == 0) {
+        if (sh && p_share_cleanup) p_share_cleanup(sh);
         if (p_global_cleanup) p_global_cleanup();
         if (g_curl_handle) {
             dlclose(g_curl_handle);
@@ -252,7 +304,8 @@ static int http_perform(const char *url, const char *json_body, int is_post,
     }
 
     char ca_path[640];
-    CURL *c = pool_acquire(ca_path, sizeof(ca_path));
+    CURLSH *sh = NULL;
+    CURL *c = pool_acquire(ca_path, sizeof(ca_path), &sh);
     if (!c) {
         snprintf(out->error, sizeof(out->error), "libcurl unavailable or shutting down");
         return 0;
@@ -285,6 +338,9 @@ static int http_perform(const char *url, const char *json_body, int is_post,
     memset(&mb, 0, sizeof(mb));
     mb.max_bytes = max_bytes ? max_bytes : (4 * 1024 * 1024);
 
+    if (sh) {
+        p_easy_setopt(c, CURLOPT_SHARE_VAL, sh);
+    }
     p_easy_setopt(c, CURLOPT_URL_VAL, url);
     p_easy_setopt(c, CURLOPT_WRITEFUNCTION_VAL, (curl_write_cb)write_callback);
     p_easy_setopt(c, CURLOPT_WRITEDATA_VAL, &mb);
@@ -294,10 +350,11 @@ static int http_perform(const char *url, const char *json_body, int is_post,
     p_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_VAL, (long)(CURLPROTO_HTTP_VAL | CURLPROTO_HTTPS_VAL));
     p_easy_setopt(c, CURLOPT_NOSIGNAL_VAL, 1L);
     p_easy_setopt(c, CURLOPT_NOPROGRESS_VAL, 0L);
-    p_easy_setopt(c, CURLOPT_PROGRESSFUNCTION_VAL, (curl_progress_cb)abort_on_shutdown_cb);
+    p_easy_setopt(c, CURLOPT_XFERINFOFUNCTION_VAL, (curl_xferinfo_cb)abort_on_shutdown_xfer_cb);
     p_easy_setopt(c, CURLOPT_FORBID_REUSE_VAL, 0L);
     p_easy_setopt(c, CURLOPT_FRESH_CONNECT_VAL, 0L);
     p_easy_setopt(c, CURLOPT_TCP_KEEPALIVE_VAL, 1L);
+    p_easy_setopt(c, CURLOPT_TCP_NODELAY_VAL, 1L);
     long connect_timeout_ms = (timeout_ms > 0)
         ? (timeout_ms < 3500L ? timeout_ms : 3500L)
         : 3500L;

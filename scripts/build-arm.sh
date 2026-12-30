@@ -20,9 +20,12 @@ rm -rf "$BUILD_DIR" "$STAGE_DIR"
 mkdir -p "$BUILD_DIR" "$STAGE_DIR/assets" "$DIST_DIR"
 
 APP_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/appinfo.json")"
-echo "==> Cross-compiling Cinemana C v${APP_VER} for LG webOS 5.6 (ARMv7 softfp)..."
+echo "==> Cross-compiling Cinemana C v${APP_VER} (Console Mode) for LG webOS 5.6 (ARMv7 softfp + NEON)..."
 "$CC" \
-  -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
+  -std=gnu11 -O2 \
+  -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  -ffunction-sections -fdata-sections -flto \
+  -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
   -DCINEMANA_WEBOS \
   -DCINEMANA_VERSION="\"$APP_VER\"" \
   -I"$SYSROOT/usr/include" \
@@ -30,6 +33,7 @@ echo "==> Cross-compiling Cinemana C v${APP_VER} for LG webOS 5.6 (ARMv7 softfp)
   -I"$ROOT_DIR/src" \
   -I"$ROOT_DIR/third_party" \
   "$ROOT_DIR/src/main.c" \
+  "$ROOT_DIR/src/util.c" \
   "$ROOT_DIR/src/http.c" \
   "$ROOT_DIR/src/progress.c" \
   "$ROOT_DIR/src/settings.c" \
@@ -42,10 +46,12 @@ echo "==> Cross-compiling Cinemana C v${APP_VER} for LG webOS 5.6 (ARMv7 softfp)
   "$ROOT_DIR/src/catalog.c" \
   "$ROOT_DIR/src/search_fuzzy.c" \
   "$ROOT_DIR/src/video_webos.c" \
+  "$ROOT_DIR/src/poster_cache.c" \
+  "$ROOT_DIR/src/api.c" \
   "$ROOT_DIR/third_party/cJSON.c" \
   -o "$BUILD_DIR/cinemana-native" \
   -L"$SYSROOT/usr/lib" \
-  -Wl,--as-needed \
+  -Wl,--gc-sections -Wl,--as-needed \
   -lSDL2 -ldl -lpthread -lm -static-libgcc
 
 "$STRIP" --strip-unneeded "$BUILD_DIR/cinemana-native"
