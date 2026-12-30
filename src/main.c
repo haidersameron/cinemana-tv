@@ -34,7 +34,7 @@
 #include <unistd.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.1.1"
+#define CINEMANA_VERSION "1.1.2"
 #endif
 
 #define APP_ID_STR "com.cinemana.c"
@@ -237,23 +237,42 @@ static void update_proc_memory(void) {
 }
 
 static unsigned char *downscale_rgba(const unsigned char *src, int sw, int sh, int dw, int dh) {
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
     unsigned char *dst = (unsigned char *)malloc((size_t)dw * (size_t)dh * 4);
     if (!dst) return NULL;
-    float sx_ratio = (float)sw / (float)dw;
-    float sy_ratio = (float)sh / (float)dh;
+
+    /* Cover-fit center crop so landscape banners never squish into 2:3 portrait cards */
+    float src_aspect = (float)sw / (float)sh;
+    float dst_aspect = (float)dw / (float)dh;
+    float crop_x = 0.0f, crop_y = 0.0f;
+    float crop_w = (float)sw, crop_h = (float)sh;
+    if (src_aspect > dst_aspect * 1.02f) {
+        crop_w = (float)sh * dst_aspect;
+        crop_x = ((float)sw - crop_w) * 0.5f;
+    } else if (src_aspect < dst_aspect * 0.98f) {
+        crop_h = (float)sw / dst_aspect;
+        crop_y = ((float)sh - crop_h) * 0.5f;
+    }
+
+    float sx_ratio = crop_w / (float)dw;
+    float sy_ratio = crop_h / (float)dh;
     for (int y = 0; y < dh; y++) {
-        float fy = (y + 0.5f) * sy_ratio - 0.5f;
+        float fy = crop_y + (y + 0.5f) * sy_ratio - 0.5f;
         int y0 = (int)floorf(fy);
         int y1 = y0 + 1;
         float wy = fy - (float)y0;
         if (y0 < 0) y0 = 0;
+        if (y0 >= sh) y0 = sh - 1;
+        if (y1 < 0) y1 = 0;
         if (y1 >= sh) y1 = sh - 1;
         for (int x = 0; x < dw; x++) {
-            float fx = (x + 0.5f) * sx_ratio - 0.5f;
+            float fx = crop_x + (x + 0.5f) * sx_ratio - 0.5f;
             int x0 = (int)floorf(fx);
             int x1 = x0 + 1;
             float wx = fx - (float)x0;
             if (x0 < 0) x0 = 0;
+            if (x0 >= sw) x0 = sw - 1;
+            if (x1 < 0) x1 = 0;
             if (x1 >= sw) x1 = sw - 1;
 
             const unsigned char *p00 = src + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4;
@@ -450,7 +469,7 @@ static int poster_disk_read(const char *url, unsigned char **out_buf, size_t *ou
 
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
-    if (st.st_size < 64 || st.st_size > 3 * 1024 * 1024) return 0;
+    if (st.st_size < 64 || st.st_size > 5 * 1024 * 1024) return 0;
     time_t now_t = time(NULL);
     if (now_t > st.st_mtime && (now_t - st.st_mtime) > (14 * 86400)) return 0;
 
@@ -474,7 +493,7 @@ static int poster_disk_read(const char *url, unsigned char **out_buf, size_t *ou
 }
 
 static void poster_disk_write(const char *url, const unsigned char *data, size_t sz) {
-    if (!data || sz < 64 || sz > 512 * 1024 || !g_poster_cache_dir[0]) return;
+    if (!data || sz < 64 || sz > 1536 * 1024 || !g_poster_cache_dir[0]) return;
     char path[640], tmp[704];
     poster_disk_path_for_url(url, path, sizeof(path));
     if (!path[0]) return;
@@ -522,6 +541,64 @@ static void tj_load_once(void) {
     }
 }
 
+/* Optional runtime dlopen(libwebp) decoder for WebP posters & banners */
+typedef uint8_t *(*WebPDecodeRGBAFn)(const uint8_t *, size_t, int *, int *);
+typedef int (*WebPGetInfoFn)(const uint8_t *, size_t, int *, int *);
+typedef void (*WebPFreeFn)(void *);
+
+static pthread_once_t g_webp_once = PTHREAD_ONCE_INIT;
+static void *g_webp_lib = NULL;
+static WebPDecodeRGBAFn p_WebPDecodeRGBA = NULL;
+static WebPGetInfoFn p_WebPGetInfo = NULL;
+static WebPFreeFn p_WebPFree = NULL;
+static int g_webp_ready = 0;
+
+static void webp_load_once(void) {
+    static const char *const libs[] = {
+        "libwebp.so.7", "libwebp.so.6", "libwebp.so.5", "libwebp.so"
+    };
+    for (int i = 0; i < 4; i++) {
+        g_webp_lib = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_webp_lib) break;
+    }
+    if (!g_webp_lib) return;
+    void *s0 = dlsym(g_webp_lib, "WebPDecodeRGBA");
+    void *s1 = dlsym(g_webp_lib, "WebPFree");
+    void *s2 = dlsym(g_webp_lib, "WebPGetInfo");
+    memcpy(&p_WebPDecodeRGBA, &s0, sizeof(p_WebPDecodeRGBA));
+    memcpy(&p_WebPFree, &s1, sizeof(p_WebPFree));
+    memcpy(&p_WebPGetInfo, &s2, sizeof(p_WebPGetInfo));
+    if (p_WebPDecodeRGBA) {
+        g_webp_ready = 1;
+    }
+}
+
+static void poster_free_decoded(unsigned char *buf, int alloc_kind) {
+    if (!buf) return;
+    if (alloc_kind == 1) {
+        stbi_image_free(buf);
+    } else if (alloc_kind == 2 && p_WebPFree) {
+        p_WebPFree(buf);
+    } else {
+        free(buf);
+    }
+}
+
+static int g_poster_fail_logs = 0;
+
+static void poster_log_failure(const char *stage, const char *url, const char *reason,
+                               const unsigned char *magic, size_t sz) {
+    if (__atomic_fetch_add(&g_poster_fail_logs, 1, __ATOMIC_RELAXED) >= 5) return;
+    if (magic && sz >= 4) {
+        fprintf(stderr, "[poster] %s failed: url=%.160s reason=%.96s bytes=%zu magic=%02X %02X %02X %02X\n",
+                stage ? stage : "err", url ? url : "", reason ? reason : "unknown",
+                sz, magic[0], magic[1], magic[2], magic[3]);
+    } else {
+        fprintf(stderr, "[poster] %s failed: url=%.160s reason=%.96s bytes=%zu magic=none\n",
+                stage ? stage : "err", url ? url : "", reason ? reason : "unknown", sz);
+    }
+}
+
 static void dec_sem_acquire(void) {
     pthread_mutex_lock(&g_dec_lock);
     while (g_dec_active >= POSTER_DEC_SLOTS) {
@@ -539,11 +616,37 @@ static void dec_sem_release(void) {
 }
 
 static unsigned char *poster_decode_rgba(const unsigned char *data, size_t sz,
-                                         int *out_w, int *out_h, int *out_is_stbi) {
+                                         int *out_w, int *out_h, int *out_alloc_kind) {
     *out_w = 0;
     *out_h = 0;
-    *out_is_stbi = 0;
+    *out_alloc_kind = 0;
     if (!data || sz < 16) return NULL;
+
+    /* Detect RIFF....WEBP magic and decode via dynamically loaded libwebp */
+    if (data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+        data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+        pthread_once(&g_webp_once, webp_load_once);
+        if (g_webp_ready) {
+            int ww = 0, hh = 0;
+            if (!p_WebPGetInfo ||
+                (p_WebPGetInfo(data, sz, &ww, &hh) &&
+                 ww > 0 && hh > 0 && ww <= 4096 && hh <= 4096 &&
+                 (uint64_t)ww * (uint64_t)hh <= 16000000ULL)) {
+                ww = 0;
+                hh = 0;
+                unsigned char *wbuf = p_WebPDecodeRGBA(data, sz, &ww, &hh);
+                if (wbuf && ww > 0 && hh > 0 && ww <= 4096 && hh <= 4096 &&
+                    (uint64_t)ww * (uint64_t)hh <= 16000000ULL) {
+                    *out_w = ww;
+                    *out_h = hh;
+                    *out_alloc_kind = 2;
+                    return wbuf;
+                }
+                if (wbuf) poster_free_decoded(wbuf, 2);
+            }
+        }
+        return NULL;
+    }
 
     pthread_once(&g_tj_once, tj_load_once);
     if (g_tj_ready && data[0] == 0xFF && data[1] == 0xD8) {
@@ -573,7 +676,7 @@ static unsigned char *poster_decode_rgba(const unsigned char *data, size_t sz,
                         p_tjDestroy(tjh);
                         *out_w = dw;
                         *out_h = dh;
-                        *out_is_stbi = 0;
+                        *out_alloc_kind = 0;
                         return buf;
                     }
                     free(buf);
@@ -597,7 +700,7 @@ static unsigned char *poster_decode_rgba(const unsigned char *data, size_t sz,
     }
     *out_w = sw;
     *out_h = sh;
-    *out_is_stbi = 1;
+    *out_alloc_kind = 1;
     return decoded;
 }
 
@@ -838,11 +941,16 @@ static void *poster_worker_loop(void *arg) {
         HttpResponse res;
         memset(&res, 0, sizeof(res));
         if (!from_disk) {
-            if (!http_get(url, 8000, 3 * 1024 * 1024, &res)) {
+            if (!http_get(url, 8000, 5 * 1024 * 1024, &res)) {
+                char err_copy[128];
+                snprintf(err_copy, sizeof(err_copy), "%s", res.error[0] ? res.error : "http_get_failed");
                 http_response_free(&res);
+                int log_it = 0;
                 pthread_mutex_lock(&g_data_lock);
+                log_it = g_poster_workers_running;
                 poster_slot_mark_failed_locked(&g_posters[slot]);
                 pthread_mutex_unlock(&g_data_lock);
+                if (log_it) poster_log_failure("fetch", url, err_copy, NULL, 0);
                 continue;
             }
             poster_disk_write(url, res.data, res.size);
@@ -860,19 +968,27 @@ static void *poster_worker_loop(void *arg) {
             break;
         }
 
+        unsigned char magic[4] = { 0, 0, 0, 0 };
+        size_t magic_sz = img_size;
+        if (img_bytes && img_size >= 4) {
+            memcpy(magic, img_bytes, 4);
+        }
+
         /* Guard CPU decode/scale/blur with DEC_SLOTS = 2 semaphore */
         dec_sem_acquire();
-        int sw = 0, sh = 0, is_stbi = 0;
-        unsigned char *decoded = poster_decode_rgba(img_bytes, img_size, &sw, &sh, &is_stbi);
+        int sw = 0, sh = 0, alloc_kind = 0;
+        unsigned char *decoded = poster_decode_rgba(img_bytes, img_size, &sw, &sh, &alloc_kind);
         if (from_disk) free(img_bytes);
         else http_response_free(&res);
 
         if (!decoded || sw <= 0 || sh <= 0) {
             if (decoded) {
-                if (is_stbi) stbi_image_free(decoded);
-                else free(decoded);
+                poster_free_decoded(decoded, alloc_kind);
             }
             dec_sem_release();
+            poster_log_failure("decode", url,
+                               from_disk ? "disk_decode_failed" : "net_decode_failed",
+                               magic, magic_sz);
             if (from_disk) {
                 char bad_path[640];
                 poster_disk_path_for_url(url, bad_path, sizeof(bad_path));
@@ -886,8 +1002,7 @@ static void *poster_worker_loop(void *arg) {
 
         /* Downscale FIRST -> free full decode immediately -> palette & 96x54 frost on thumb */
         unsigned char *thumb = downscale_rgba(decoded, sw, sh, POSTER_W, POSTER_H);
-        if (is_stbi) stbi_image_free(decoded);
-        else free(decoded);
+        poster_free_decoded(decoded, alloc_kind);
 
         uint32_t accent = 0;
         unsigned char *frost = NULL;
@@ -913,6 +1028,35 @@ static void *poster_worker_loop(void *arg) {
         pthread_mutex_unlock(&g_data_lock);
     }
     return NULL;
+}
+
+static int extract_info_poster_url(const cJSON *info, char *out, size_t cap) {
+    if (!cJSON_IsObject(info) || !out || cap == 0) return 0;
+    out[0] = '\0';
+    CatalogItem tmp;
+    if (catalog_parse_item(info, 1, &tmp) && tmp.poster_url[0]) {
+        snprintf(out, cap, "%s", tmp.poster_url);
+        return 1;
+    }
+    static const char *const keys[] = {
+        "imgMediumThumbObjUrl", "imgThumbObjUrl", "imgObjUrl", "img",
+        "posterObjUrl", "posterUrl", "poster",
+        "bannerThumbObjUrl", "bannerObjUrl", "imageObjUrl", "imageUrl", "image"
+    };
+    const int nk = (int)(sizeof(keys) / sizeof(keys[0]));
+    for (int i = 0; i < nk; i++) {
+        const char *v = json_str(info, keys[i]);
+        if (!v || !v[0]) continue;
+        if (v[0] == '/' && v[1] == '/') {
+            snprintf(out, cap, "https:%s", v);
+        } else if (v[0] == '/') {
+            snprintf(out, cap, "https://cinemana.shabakaty.com%s", v);
+        } else {
+            snprintf(out, cap, "%s", v);
+        }
+        return out[0] != '\0';
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -946,6 +1090,7 @@ static void *summary_fetch_thread(void *arg) {
     char path[96];
     snprintf(path, sizeof(path), "allVideoInfo/id/%s", vid);
     char story[512] = "";
+    char fetched_poster[512] = "";
     int dur_min = 0;
     int ok = 0;
 
@@ -959,6 +1104,8 @@ static void *summary_fetch_thread(void *arg) {
             if (!st) st = json_str(info, "story");
             if (!st) st = json_str(info, "description");
             if (st) snprintf(story, sizeof(story), "%s", st);
+
+            extract_info_poster_url(info, fetched_poster, sizeof(fetched_poster));
 
             int dur_raw = json_int(info, "duration", 0);
             if (dur_raw <= 0) dur_raw = json_int(info, "time", 0);
@@ -983,6 +1130,25 @@ static void *summary_fetch_thread(void *arg) {
             }
             g_summaries[i].last_used = ++g_summary_clock;
             break;
+        }
+    }
+    if (fetched_poster[0]) {
+        for (int hi = 0; hi < g_hero.count; hi++) {
+            if (strcmp(g_hero.items[hi].id, vid) != 0) continue;
+            int need_replace = (g_hero.items[hi].poster_url[0] == '\0');
+            if (!need_replace && strcmp(g_hero.items[hi].poster_url, fetched_poster) != 0) {
+                for (int pi = 0; pi < POSTER_CACHE_MAX; pi++) {
+                    if (g_posters[pi].state == -1 &&
+                        strcmp(g_posters[pi].url, g_hero.items[hi].poster_url) == 0) {
+                        need_replace = 1;
+                        break;
+                    }
+                }
+            }
+            if (need_replace) {
+                snprintf(g_hero.items[hi].poster_url, sizeof(g_hero.items[hi].poster_url),
+                         "%s", fetched_poster);
+            }
         }
     }
     pthread_mutex_unlock(&g_data_lock);
@@ -1257,6 +1423,46 @@ static void *home_loader_thread(void *arg) {
                                            &groups[gcount].list, NULL, 0) > 0) {
                 gcount++;
             }
+        }
+    }
+
+    /* Backfill any missing banner posters from loaded groups by ID, then up to 10 allVideoInfo lookups */
+    for (int bi = 0; bi < banners.count; bi++) {
+        if (banners.items[bi].poster_url[0]) continue;
+        for (int gi = 0; gi < gcount && !banners.items[bi].poster_url[0]; gi++) {
+            for (int ki = 0; ki < groups[gi].list.count; ki++) {
+                if (groups[gi].list.items[ki].poster_url[0] &&
+                    strcmp(groups[gi].list.items[ki].id, banners.items[bi].id) == 0) {
+                    snprintf(banners.items[bi].poster_url, sizeof(banners.items[bi].poster_url),
+                             "%s", groups[gi].list.items[ki].poster_url);
+                    break;
+                }
+            }
+        }
+    }
+    int backfill_fetched = 0;
+    for (int bi = 0; bi < banners.count && backfill_fetched < 10; bi++) {
+        if (banners.items[bi].poster_url[0] || !banners.items[bi].id[0]) continue;
+        int stale = 0;
+        pthread_mutex_lock(&g_data_lock);
+        stale = (!g_poster_workers_running || seq != g_home_seq);
+        pthread_mutex_unlock(&g_data_lock);
+        if (stale) break;
+
+        char ipath[96];
+        snprintf(ipath, sizeof(ipath), "allVideoInfo/id/%s", banners.items[bi].id);
+        HttpResponse ires;
+        backfill_fetched++;
+        if (api_get_with_failover(ipath, 4000, &ires)) {
+            cJSON *info = cJSON_ParseWithLength((const char *)ires.data, ires.size);
+            http_response_free(&ires);
+            if (info) {
+                extract_info_poster_url(info, banners.items[bi].poster_url,
+                                        sizeof(banners.items[bi].poster_url));
+                cJSON_Delete(info);
+            }
+        } else {
+            http_response_free(&ires);
         }
     }
 
@@ -2736,6 +2942,33 @@ static void viewbuf_free(ViewBuf *vb) {
     vb->views = NULL;
     vb->items_cap = 0;
     vb->views_cap = 0;
+}
+
+/* Compute scroll-based visible+prefetch index range [vlo..vhi] for a Home Unfold row.
+ * Uses actual scroll_x so right-side cards (0..3) are never skipped when col is carried right/left. */
+static void calc_home_row_vis_range(int vis_row, int is_stage, float scroll_x,
+                                    int col, int count, int *out_vlo, int *out_vhi) {
+    if (!vis_row || count <= 0) {
+        *out_vlo = 999999;
+        *out_vhi = -1;
+        return;
+    }
+    if (scroll_x < 0.0f) scroll_x = 0.0f;
+    int pitch = is_stage ? (UF_SW + UF_SGAP) : (UF_CW + UF_CGAP);
+    int vlo = (int)floorf(scroll_x / (float)pitch) - 1;
+    int vhi = (int)ceilf((scroll_x + 1824.0f) / (float)pitch) + 1;
+    if (col >= 0 && col < count) {
+        if (col - 1 < vlo) vlo = col - 1;
+        if (col + (is_stage ? 3 : 2) > vhi) vhi = col + (is_stage ? 3 : 2);
+    }
+    if (vlo < 0) vlo = 0;
+    if (vhi >= count) vhi = count - 1;
+    if (vlo > vhi) {
+        vlo = 0;
+        vhi = count - 1;
+    }
+    *out_vlo = vlo;
+    *out_vhi = vhi;
 }
 
 /* Helper to copy a CatalogList into a growable ViewBuf and lazily queue posters ONLY for visible range [vis_lo..vis_hi] */
@@ -5648,9 +5881,10 @@ int main(int argc, char *argv[]) {
                     int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
                     int foc_i = (rcount == home_stage_row) ? col : -1;
-                    int n = fill_viewbuf_locked(&vb_cw, &g_cw,
-                                                vis_row ? (col - 1) : 999999,
-                                                vis_row ? (col + 10) : -1, 1, foc_i, rprio, now_ms);
+                    int vlo = 999999, vhi = -1;
+                    calc_home_row_vis_range(vis_row, rcount == home_stage_row, home_sx[rcount].v,
+                                            col, g_cw.count, &vlo, &vhi);
+                    int n = fill_viewbuf_locked(&vb_cw, &g_cw, vlo, vhi, 1, foc_i, rprio, now_ms);
                     hm.home_rows[rcount].title = "متابعة المشاهدة";
                     hm.home_rows[rcount].items = vb_cw.views;
                     home_row_views_w[rcount] = vb_cw.views;
@@ -5663,9 +5897,10 @@ int main(int argc, char *argv[]) {
                     int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
                     int foc_i = (rcount == home_stage_row) ? col : -1;
-                    int n = fill_viewbuf_locked(&vb_hero, &g_hero,
-                                                vis_row ? (col - 1) : 999999,
-                                                vis_row ? (col + 10) : -1, 0, foc_i, rprio, now_ms);
+                    int vlo = 999999, vhi = -1;
+                    calc_home_row_vis_range(vis_row, rcount == home_stage_row, home_sx[rcount].v,
+                                            col, g_hero.count, &vlo, &vhi);
+                    int n = fill_viewbuf_locked(&vb_hero, &g_hero, vlo, vhi, 0, foc_i, rprio, now_ms);
                     hm.home_rows[rcount].title = "أحدث الأعمال";
                     hm.home_rows[rcount].items = vb_hero.views;
                     home_row_views_w[rcount] = vb_hero.views;
@@ -5680,8 +5915,9 @@ int main(int argc, char *argv[]) {
                     int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
                     int foc_i = (rcount == home_stage_row) ? col : -1;
-                    int vlo = vis_row ? (col - 1) : 999999;
-                    int vhi = vis_row ? (col + 10) : -1;
+                    int vlo = 999999, vhi = -1;
+                    calc_home_row_vis_range(vis_row, rcount == home_stage_row, home_sx[rcount].v,
+                                            col, g_home_groups[gi].list.count, &vlo, &vhi);
                     int n = fill_viewbuf_locked(&vb_groups[gi], &g_home_groups[gi].list,
                                                 vlo, vhi, 0, foc_i, rprio, now_ms);
                     hm.home_rows[rcount].title = group_titles[gi];
@@ -5698,8 +5934,9 @@ int main(int argc, char *argv[]) {
                     int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
                     int foc_i = (rcount == home_stage_row) ? col : -1;
-                    int vlo = vis_row ? (col - 1) : 999999;
-                    int vhi = vis_row ? (col + 10) : -1;
+                    int vlo = 999999, vhi = -1;
+                    calc_home_row_vis_range(vis_row, rcount == home_stage_row, home_sx[rcount].v,
+                                            col, g_collection_count, &vlo, &vhi);
                     for (int ci = 0; ci < g_collection_count; ci++) {
                         memset(&vb_franchises.items[ci], 0, sizeof(CatalogItem));
                         snprintf(vb_franchises.items[ci].id, sizeof(vb_franchises.items[ci].id), "%.31s", g_collections[ci].id);

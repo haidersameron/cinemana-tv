@@ -632,6 +632,63 @@ static void local_copy_id(const cJSON *obj, const char *key, char *out, size_t c
     }
 }
 
+static int normalize_poster_url(const char *raw, char *out, size_t cap) {
+    if (!raw || !out || cap == 0) return 0;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') raw++;
+    size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' ||
+                       raw[len - 1] == '\r' || raw[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    if (len >= 2 && raw[0] == '/' && raw[1] == '/') {
+        snprintf(out, cap, "https:%.*s", (int)len, raw);
+    } else if (raw[0] == '/') {
+        snprintf(out, cap, "https://cinemana.shabakaty.com%.*s", (int)len, raw);
+    } else {
+        snprintf(out, cap, "%.*s", (int)len, raw);
+    }
+    return out[0] != '\0';
+}
+
+static int extract_poster_url(const cJSON *el, char *out, size_t cap) {
+    if (!cJSON_IsObject(el) || !out || cap == 0) return 0;
+    out[0] = '\0';
+
+    static const char *const direct_keys[] = {
+        "imgMediumThumbObjUrl", "imgThumbObjUrl", "imgObjUrl", "img",
+        "posterObjUrl", "posterUrl", "poster",
+        "bannerThumbObjUrl", "bannerObjUrl", "imgBannerObjUrl", "imgBanner",
+        "bannerImg", "banner_img", "banner",
+        "mobileImg", "coverObjUrl", "cover",
+        "imageObjUrl", "imageUrl", "image", "thumb"
+    };
+    const int n_direct = (int)(sizeof(direct_keys) / sizeof(direct_keys[0]));
+    for (int i = 0; i < n_direct; i++) {
+        const char *v = local_json_str(el, direct_keys[i]);
+        if (v && normalize_poster_url(v, out, cap)) return 1;
+    }
+
+    static const char *const nested_objs[] = { "img", "image", "poster", "banner", "video" };
+    static const char *const nested_keys[] = {
+        "imgMediumThumbObjUrl", "imgThumbObjUrl", "imgObjUrl", "url", "img"
+    };
+    const int n_objs = (int)(sizeof(nested_objs) / sizeof(nested_objs[0]));
+    const int n_nkeys = (int)(sizeof(nested_keys) / sizeof(nested_keys[0]));
+    for (int oi = 0; oi < n_objs; oi++) {
+        const cJSON *sub = cJSON_GetObjectItemCaseSensitive(el, nested_objs[oi]);
+        if (!cJSON_IsObject(sub)) continue;
+        for (int ki = 0; ki < n_nkeys; ki++) {
+            const char *v = local_json_str(sub, nested_keys[ki]);
+            if (v && normalize_poster_url(v, out, cap)) return 1;
+        }
+    }
+    return 0;
+}
+
 int catalog_parse_item(const cJSON *el, int default_kind, CatalogItem *out) {
     if (!cJSON_IsObject(el) || !out) return 0;
     memset(out, 0, sizeof(*out));
@@ -682,11 +739,7 @@ int catalog_parse_item(const cJSON *el, int default_kind, CatalogItem *out) {
         snprintf(out->stars, sizeof(out->stars), "%.1f", st->valuedouble);
     }
 
-    const char *img = local_json_str(el, "imgMediumThumbObjUrl");
-    if (!img) img = local_json_str(el, "imgThumbObjUrl");
-    if (!img) img = local_json_str(el, "imgObjUrl");
-    if (!img) img = local_json_str(el, "img");
-    if (img) snprintf(out->poster_url, sizeof(out->poster_url), "%s", img);
+    extract_poster_url(el, out->poster_url, sizeof(out->poster_url));
 
     int kind = local_json_int(el, "kind", default_kind);
     if (kind != 1 && kind != 2) kind = (default_kind == 2) ? 2 : 1;
@@ -756,10 +809,7 @@ int catalog_parse_collections(const cJSON *root, CollectionItemApi *out, int max
         }
         snprintf(c->title, sizeof(c->title), "%s", dn);
 
-        const char *img = local_json_str(el, "imgMediumThumbObjUrl");
-        if (!img) img = local_json_str(el, "imgObjUrl");
-        if (!img) img = local_json_str(el, "imgThumbObjUrl");
-        if (img) snprintf(c->poster_url, sizeof(c->poster_url), "%s", img);
+        extract_poster_url(el, c->poster_url, sizeof(c->poster_url));
 
         const cJSON *content = cJSON_GetObjectItemCaseSensitive(el, "content");
         if (cJSON_IsArray(content)) {

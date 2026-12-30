@@ -10,7 +10,7 @@
 #include <string.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.1.1"
+#define CINEMANA_VERSION "1.1.2"
 #endif
 
 static const SDL_Color COL_BRAND_RED   = { 199,  21,  11, 255 }; /* #C7150B */

@@ -1298,6 +1298,79 @@ static void test_v110_liquid_glass_and_pipeline(void) {
     printf("  PASS: v1.1.0 Liquid Glass & Shutdown (timeline/OK dedupe, accent_rgb, tex_alpha, ui_fx_draw_vscrim, http_begin_shutdown)\n");
 }
 
+static void test_v112_banner_keys_and_visible_range(void) {
+    /* 1. catalog_parse_item extracts alternate banner keys and normalizes // and / URLs */
+    {
+        cJSON *o1 = cJSON_Parse("{\"nb\":\"501\",\"ar_title\":\"فيلم 1\",\"bannerObjUrl\":\"//cdn.shabakaty.com/b1.jpg\"}");
+        assert(o1 != NULL);
+        CatalogItem it;
+        assert(catalog_parse_item(o1, 1, &it) == 1);
+        assert(strcmp(it.poster_url, "https://cdn.shabakaty.com/b1.jpg") == 0);
+        cJSON_Delete(o1);
+    }
+    {
+        cJSON *o2 = cJSON_Parse("{\"id\":\"502\",\"title\":\"Banner 2\",\"bannerImg\":\"/uploads/b2.webp\"}");
+        assert(o2 != NULL);
+        CatalogItem it;
+        assert(catalog_parse_item(o2, 1, &it) == 1);
+        assert(strcmp(it.poster_url, "https://cinemana.shabakaty.com/uploads/b2.webp") == 0);
+        cJSON_Delete(o2);
+    }
+    {
+        cJSON *o3 = cJSON_Parse("{\"video_id\":\"503\",\"en_title\":\"Nested\",\"banner\":{\"url\":\"//img.test/n3.jpg\"}}");
+        assert(o3 != NULL);
+        CatalogItem it;
+        assert(catalog_parse_item(o3, 1, &it) == 1);
+        assert(strcmp(it.poster_url, "https://img.test/n3.jpg") == 0);
+        cJSON_Delete(o3);
+    }
+    {
+        cJSON *o4 = cJSON_Parse("{\"id\":504,\"title\":\"Video Nested\",\"video\":{\"imgMediumThumbObjUrl\":\"/m/p4.jpg\"}}");
+        assert(o4 != NULL);
+        CatalogItem it;
+        assert(catalog_parse_item(o4, 2, &it) == 1);
+        assert(strcmp(it.poster_url, "https://cinemana.shabakaty.com/m/p4.jpg") == 0);
+        cJSON_Delete(o4);
+    }
+
+    /* 2. Compact row visible range for scroll_x = 152, col = 5, count = 11 covers 0..10 */
+    {
+        float scroll_x = 152.0f;
+        int col = 5;
+        int count = 11;
+        int pitch = UF_CW + UF_CGAP;
+        int vlo = (int)floorf(scroll_x / (float)pitch) - 1;
+        int vhi = (int)ceilf((scroll_x + 1824.0f) / (float)pitch) + 1;
+        if (col - 1 < vlo) vlo = col - 1;
+        if (col + 2 > vhi) vhi = col + 2;
+        if (vlo < 0) vlo = 0;
+        if (vhi >= count) vhi = count - 1;
+        assert(vlo == 0);
+        assert(vhi == 10);
+
+        /* Verify against actual hui_unfold_card_rect() layout for a compact row */
+        HuiModel hm;
+        memset(&hm, 0, sizeof(hm));
+        HuiCardView items[11];
+        memset(items, 0, sizeof(items));
+        hm.home_row_count = 2;
+        hm.home_stage_row = 0;
+        hm.home_rows[1].items = items;
+        hm.home_rows[1].count = count;
+        hm.home_row_uk[1] = 0.0f;
+        hm.home_row_fc[1] = (float)col;
+        hm.home_row_scroll[1] = scroll_x;
+        for (int c = 0; c < count; c++) {
+            SDL_Rect cr = hui_unfold_card_rect(&hm, 1, c);
+            if (cr.x + cr.w >= 48 && cr.x <= 1872) {
+                assert(c >= vlo && c <= vhi);
+            }
+        }
+    }
+
+    printf("  PASS: v1.1.2 Banner Keys, URL Normalization & Compact Row Visible Range (0..10)\n");
+}
+
 int main(void) {
     printf("Running native C unit tests (ASan + UBSan)...\n");
     test_arabic_shaping();
@@ -1320,6 +1393,7 @@ int main(void) {
     test_v101_webos_luna_subscribe_and_seek();
     test_origin_ui_fx_and_unfold();
     test_v110_liquid_glass_and_pipeline();
+    test_v112_banner_keys_and_visible_range();
     printf("All native C unit tests passed cleanly.\n");
     return 0;
 }
