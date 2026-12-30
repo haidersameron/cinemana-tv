@@ -10,18 +10,14 @@
 #include <string.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.1.0"
+#define CINEMANA_VERSION "1.1.1"
 #endif
 
 static const SDL_Color COL_BRAND_RED   = { 199,  21,  11, 255 }; /* #C7150B */
 static const SDL_Color COL_ACCENT      = { 255,  75,  51, 255 }; /* #FF4B33 */
 static const SDL_Color COL_WHITE       = { 255, 255, 255, 255 };
-static const SDL_Color COL_DARK_FG     = {  16,  18,  24, 255 };
 static const SDL_Color COL_TEXT_SUB    = { 184, 184, 194, 255 };
-static const SDL_Color COL_SURFACE     = { 255, 255, 255,  24 };
-static const SDL_Color COL_CARD_BG     = {  22,  24,  34, 255 };
 static const SDL_Color COL_SHADOW      = {   0,   0,   0, 115 };
-static const SDL_Color COL_PANEL_BG    = {  16,  17,  24, 236 };
 
 /* Full horizontal width reclaimed after replacing left sidebar with floating glass top bar */
 #define CONTENT_X       48
@@ -121,6 +117,7 @@ typedef enum {
     HUI_ICON_PLAY,
     HUI_ICON_CLEAR,
     HUI_ICON_BACK,
+    HUI_ICON_STAR,
     HUI_ICON_COUNT
 } HuiIconId;
 
@@ -227,6 +224,23 @@ static float eval_hui_icon(HuiIconId id, float x, float y) {
             float d3 = h_sd_seg(x, y, -0.50f, 0.0f, 0.0f,  0.44f) - sw;
             float d = d1 < d2 ? d1 : d2;
             return d < d3 ? d : d3;
+        }
+        case HUI_ICON_STAR: {
+            const float R = 0.72f, r = 0.30f;
+            float d = 10.0f;
+            for (int i = 0; i < 5; i++) {
+                float a0 = -1.5707963f + (float)i * 1.2566371f;
+                float am = a0 - 0.62831853f;
+                float ap = a0 + 0.62831853f;
+                float ox = cosf(a0) * R, oy = sinf(a0) * R;
+                float lx = cosf(am) * r, ly = sinf(am) * r;
+                float rx = cosf(ap) * r, ry = sinf(ap) * r;
+                float d1 = h_sd_tri(x, y, 0.0f, 0.0f, lx, ly, ox, oy);
+                float d2 = h_sd_tri(x, y, 0.0f, 0.0f, ox, oy, rx, ry);
+                if (d1 < d) d = d1;
+                if (d2 < d) d = d2;
+            }
+            return d - 0.02f;
         }
         default:
             return 1.0f;
@@ -593,10 +607,10 @@ int hui_hit_test_sd_episodes(const HuiModel *m, int mx, int my) {
 }
 
 static int sd_recs_header_y(const HuiModel *m) {
-    if (!m) return 632;
+    if (!m) return 574;
     int is_series = (m->sd_series.kind == 2);
     if (!is_series && m->sd_season_count == 0) {
-        return 632;
+        return 574;
     }
     int ep_rows = (m->sd_episode_count > 0)
         ? ((m->sd_episode_count + SD_EP_COLS - 1) / SD_EP_COLS) : 1;
@@ -748,67 +762,148 @@ static int draw_wrapped_text(TextEngine *te, const char *utf8,
     return drawn;
 }
 
+static Uint8 card_tex_alpha(const HuiCardView *item) {
+    return (item && item->tex_alpha > 0) ? item->tex_alpha : 255;
+}
+
+static void build_rounded_slices(SDL_Rect r, int rad, SDL_Rect slices[5]) {
+    if (rad < 2) rad = 2;
+    if (rad > r.w / 2) rad = r.w / 2;
+    if (rad > r.h / 2) rad = r.h / 2;
+    int m = (int)ceilf((float)rad * 0.35f);
+    if (m < 2) m = 2;
+    if (m >= rad) m = rad - 1;
+
+    slices[0] = (SDL_Rect){ r.x + rad, r.y + 2,         r.w - rad * 2, m - 2 };
+    slices[1] = (SDL_Rect){ r.x + m,   r.y + m,         r.w - m * 2,   rad - m };
+    slices[2] = (SDL_Rect){ r.x + 2,   r.y + rad,       r.w - 4,       r.h - rad * 2 };
+    slices[3] = (SDL_Rect){ r.x + m,   r.y + r.h - rad, r.w - m * 2,   rad - m };
+    slices[4] = (SDL_Rect){ r.x + rad, r.y + r.h - m,   r.w - rad * 2, m - 2 };
+}
+
+static void draw_rounded_tex_clipped(SDL_Renderer *ren, SDL_Texture *tex, SDL_Rect r,
+                                     int rad, Uint8 alpha, const SDL_Rect *outer_clip) {
+    if (!ren || !tex || r.w <= 4 || r.h <= 4 || alpha == 0) return;
+    SDL_Rect slices[5];
+    build_rounded_slices(r, rad, slices);
+    SDL_SetTextureColorMod(tex, 255, 255, 255);
+    SDL_SetTextureAlphaMod(tex, alpha);
+    for (int i = 0; i < 5; i++) {
+        SDL_Rect sc = outer_clip ? intersect_rect(slices[i], *outer_clip) : slices[i];
+        if (sc.w <= 0 || sc.h <= 0) continue;
+        SDL_RenderSetClipRect(ren, &sc);
+        SDL_RenderCopy(ren, tex, NULL, &r);
+    }
+    SDL_RenderSetClipRect(ren, outer_clip);
+}
+
+static void draw_rating_pill(SDL_Renderer *ren, TextEngine *te, SDL_Rect r,
+                             const char *stars, Uint8 alpha) {
+    if (!ren || !te || !stars || !stars[0] || alpha == 0) return;
+    int rad = r.h / 2;
+    Uint8 bg_a = clamp_u8((int)roundf(44.0f * ((float)alpha / 255.0f)));
+    Uint8 rim_a = clamp_u8((int)roundf(115.0f * ((float)alpha / 255.0f)));
+    ui_fill_rounded_rect(ren, r, rad, (SDL_Color){ 250, 204, 21, bg_a });
+    ui_stroke_rounded_rect(ren, r, rad, 1, (SDL_Color){ 250, 204, 21, rim_a });
+    int icon_sz = (r.h >= 38) ? 20 : 17;
+    int font_sz = (r.h >= 38) ? 22 : 19;
+    draw_hui_icon(ren, HUI_ICON_STAR, r.x + r.w - (icon_sz / 2 + 12), r.y + r.h / 2,
+                  icon_sz, (SDL_Color){ 250, 204, 21, alpha });
+    text_draw_mid_w(te, stars, r.x + (r.w - icon_sz - 14) / 2 + 4, r.y + r.h / 2,
+                    font_sz, TEXT_WEIGHT_BOLD, (SDL_Color){ 255, 255, 255, alpha },
+                    TEXT_ALIGN_CENTER, r.w - icon_sz - 16, 0);
+}
+
 static void draw_poster_card(SDL_Renderer *ren, TextEngine *te,
                              const HuiCardView *item, SDL_Rect base_r,
-                             int focused, int show_progress) {
+                             int focused, int show_progress,
+                             SDL_Color amb, const SDL_Rect *outer_clip) {
     SDL_Rect r = focused ? scale_rect_c(base_r, 1.07f) : base_r;
+    const int rad = 16;
+
     if (focused) {
-        SDL_Rect sh = { r.x - 6, r.y + 8, r.w + 12, r.h + 8 };
-        ui_fill_rounded_rect(ren, sh, 18, COL_SHADOW);
-    }
-
-    ui_fill_rounded_rect(ren, r, 14, focused ? COL_WHITE : (SDL_Color){ 255, 255, 255, 16 });
-    if (!focused) {
-        ui_stroke_rounded_rect(ren, r, 14, 1, (SDL_Color){ 255, 255, 255, 28 });
-    }
-
-    int pad = focused ? 5 : 2;
-    int poster_h = (int)roundf((float)r.h * 0.80f);
-    SDL_Rect pr = { r.x + pad, r.y + pad, r.w - pad * 2, poster_h - pad };
-    if (item->tex) {
-        SDL_RenderCopy(ren, item->tex, NULL, &pr);
+        SDL_Rect sh = { r.x - 8, r.y + 12, r.w + 16, r.h + 10 };
+        ui_fill_rounded_rect(ren, sh, rad + 4, (SDL_Color){ 0, 0, 0, 132 });
     } else {
-        ui_fill_rounded_rect(ren, pr, 10, (SDL_Color){ 255, 255, 255, 16 });
-        ui_stroke_rounded_rect(ren, pr, 10, 1, (SDL_Color){ 255, 255, 255, 26 });
+        SDL_Rect sh = { r.x - 2, r.y + 6, r.w + 4, r.h + 4 };
+        ui_fill_rounded_rect(ren, sh, rad + 2, (SDL_Color){ 0, 0, 0, 56 });
     }
 
-    if (item->kind == 2 || item->kind == 3) {
-        SDL_Rect b = { pr.x + pr.w - 104, pr.y + 10, 94, 34 };
-        ui_fill_rounded_rect(ren, b, 8, (SDL_Color){ 14, 15, 22, 215 });
+    /* Translucent glass skeleton base behind full-bleed rounded poster */
+    ui_fill_rounded_rect(ren, r, rad, (SDL_Color){ 255, 255, 255, 16 });
+
+    if (item && item->tex) {
+        draw_rounded_tex_clipped(ren, item->tex, r, rad, card_tex_alpha(item), outer_clip);
+    }
+
+    /* Smooth bottom 34% vertical scrim clipped strictly inside rounded card slices */
+    int scrim_h = (int)roundf((float)r.h * 0.34f);
+    if (scrim_h < 78) scrim_h = 78;
+    if (scrim_h > r.h) scrim_h = r.h;
+    SDL_Rect scrim_r = { r.x, r.y + r.h - scrim_h, r.w, scrim_h };
+    SDL_Rect slices[5];
+    build_rounded_slices(r, rad, slices);
+    for (int si = 2; si < 5; si++) {
+        SDL_Rect sc = intersect_rect(slices[si], scrim_r);
+        if (outer_clip) sc = intersect_rect(sc, *outer_clip);
+        if (sc.w <= 0 || sc.h <= 0) continue;
+        SDL_RenderSetClipRect(ren, &sc);
+        ui_fx_draw_vscrim(ren, scrim_r, (SDL_Color){ 12, 13, 18, 232 }, 0);
+    }
+    SDL_RenderSetClipRect(ren, outer_clip);
+
+    /* Top-right compact dark glass type pill (Series / Collection) */
+    if (item && (item->kind == 2 || item->kind == 3)) {
+        SDL_Rect b = { r.x + r.w - 102, r.y + 12, 90, 32 };
+        ui_fill_rounded_rect(ren, b, 10, (SDL_Color){ 14, 15, 22, 196 });
+        ui_stroke_rounded_rect(ren, b, 10, 1, (SDL_Color){ 255, 255, 255, 48 });
         text_draw_mid_w(te, item->kind == 3 ? "سلسلة" : "مسلسل",
-                        b.x + b.w / 2, b.y + b.h / 2, 24,
-                        TEXT_WEIGHT_BOLD, COL_ACCENT, TEXT_ALIGN_CENTER, b.w - 8, 0);
+                        b.x + b.w / 2, b.y + b.h / 2, 22,
+                        TEXT_WEIGHT_BOLD, amb, TEXT_ALIGN_CENTER, b.w - 8, 0);
     }
 
-    if (show_progress && item->progress_percent > 0) {
-        SDL_Rect pbg = { pr.x + 8, pr.y + pr.h - 14, pr.w - 16, 8 };
-        ui_fill_rounded_rect(ren, pbg, 4, (SDL_Color){ 0, 0, 0, 190 });
+    /* Up to 2 wrapped lines of white title text inside bottom scrim (UTF-8 safe ...) */
+    int has_prog = (item && show_progress && item->progress_percent > 0);
+    int title_y = r.y + r.h - (has_prog ? 84 : 74);
+    if (item && item->title && item->title[0]) {
+        draw_wrapped_text(te, item->title, r.x + r.w - 14, title_y, 24,
+                          focused ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
+                          COL_WHITE, r.w - 28, 2, 30, 1);
+    }
+
+    /* Slim 6px ambient progress bar along bottom edge */
+    if (has_prog) {
+        SDL_Rect pbg = { r.x + 14, r.y + r.h - 16, r.w - 28, 6 };
+        ui_fill_rounded_rect(ren, pbg, 3, (SDL_Color){ 255, 255, 255, 44 });
         int fw = (pbg.w * item->progress_percent) / 100;
         if (fw < 10) fw = 10;
         if (fw > pbg.w) fw = pbg.w;
         SDL_Rect pfg = { pbg.x, pbg.y, fw, pbg.h };
-        ui_fill_rounded_rect(ren, pfg, 4, COL_ACCENT);
+        ui_fill_rounded_rect(ren, pfg, 3, amb);
     }
 
-    int ty = r.y + poster_h + (r.h - poster_h) / 2;
-    SDL_Color tcol = focused ? COL_DARK_FG : COL_WHITE;
-    text_draw_mid_w(te, item->title ? item->title : "",
-                    r.x + r.w - 14, ty, 26,
-                    focused ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                    tcol, TEXT_ALIGN_RIGHT, r.w - 28, 0);
+    /* Unfocused 1px rim; focused crisp 4px pure white rounded focus ring */
+    if (focused) {
+        ui_stroke_rounded_rect(ren, r, rad, 4, COL_WHITE);
+    } else {
+        ui_stroke_rounded_rect(ren, r, rad, 1, (SDL_Color){ 255, 255, 255, 36 });
+    }
 }
 
 static void draw_error_with_retry(SDL_Renderer *ren, TextEngine *te,
-                                  const char *msg, int focused) {
+                                  const char *msg, int focused, SDL_Color amb) {
     text_draw_mid_w(te, msg ? msg : "تعذر الاتصال بسيرفر شبكتي سينمانا",
                     CONTENT_X + CONTENT_W / 2, 480, 30, TEXT_WEIGHT_BOLD,
-                    COL_ACCENT, TEXT_ALIGN_CENTER, CONTENT_W - 80, 0);
+                    amb, TEXT_ALIGN_CENTER, CONTENT_W - 80, 0);
     SDL_Rect rb = hui_retry_btn_rect();
-    SDL_Rect r = focused ? scale_rect_c(rb, 1.08f) : rb;
-    ui_fill_rounded_rect(ren, r, 16, focused ? COL_WHITE : COL_ACCENT);
+    SDL_Rect r = focused ? scale_rect_c(rb, 1.06f) : rb;
+    if (focused) {
+        ui_fx_draw_focus_pill(ren, r, 40, amb, 1.0f, 1.0f);
+    } else {
+        ui_fx_draw_glass_pill(ren, r, 40, 0.96f, amb, 0.0f);
+    }
     text_draw_mid_w(te, "إعادة المحاولة", r.x + r.w / 2, r.y + r.h / 2, 32,
-                    TEXT_WEIGHT_BOLD, focused ? COL_DARK_FG : COL_WHITE,
-                    TEXT_ALIGN_CENTER, r.w - 32, 0);
+                    TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_CENTER, r.w - 32, 0);
 }
 
 /* ============================================================================
@@ -816,7 +911,8 @@ static void draw_error_with_retry(SDL_Renderer *ren, TextEngine *te,
  * ============================================================================ */
 static void draw_unfold_compact_card(SDL_Renderer *ren, TextEngine *te,
                                      const HuiCardView *item, SDL_Rect r,
-                                     int hovered_ring, int show_progress, int is_show_more) {
+                                     int hovered_ring, int show_progress, int is_show_more,
+                                     SDL_Rect stage_clip) {
     if (hovered_ring) {
         SDL_Rect sh = { r.x - 6, r.y + 10, r.w + 12, r.h + 8 };
         ui_fill_rounded_rect(ren, sh, 18, COL_SHADOW);
@@ -830,20 +926,20 @@ static void draw_unfold_compact_card(SDL_Renderer *ren, TextEngine *te,
         text_draw_mid_w(te, "عرض المزيد", r.x + r.w / 2, r.y + r.h / 2 + 34, 24,
                         TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_CENTER, r.w - 16, 0);
     } else if (item && item->tex) {
-        ui_fill_rounded_rect(ren, r, 14, COL_CARD_BG);
-        SDL_Rect pr = { r.x + 2, r.y + 2, r.w - 4, r.h - 4 };
-        SDL_RenderCopy(ren, item->tex, NULL, &pr);
-        ui_stroke_rounded_rect(ren, r, 14, 1, (SDL_Color){ 255, 255, 255, 32 });
+        ui_fill_rounded_rect(ren, r, 14, (SDL_Color){ 255, 255, 255, 16 });
+        draw_rounded_tex_clipped(ren, item->tex, r, 14, card_tex_alpha(item), &stage_clip);
+        ui_stroke_rounded_rect(ren, r, 14, 1, (SDL_Color){ 255, 255, 255, 34 });
 
         if (item->kind == 2 || item->kind == 3) {
-            SDL_Rect b = { pr.x + pr.w - 76, pr.y + 8, 68, 26 };
-            ui_fill_rounded_rect(ren, b, 6, (SDL_Color){ 14, 15, 22, 210 });
+            SDL_Rect b = { r.x + r.w - 76, r.y + 8, 68, 26 };
+            ui_fill_rounded_rect(ren, b, 8, (SDL_Color){ 14, 15, 22, 204 });
+            ui_stroke_rounded_rect(ren, b, 8, 1, (SDL_Color){ 255, 255, 255, 44 });
             text_draw_mid_w(te, item->kind == 3 ? "سلسلة" : "مسلسل",
                             b.x + b.w / 2, b.y + b.h / 2, 18,
                             TEXT_WEIGHT_BOLD, COL_ACCENT, TEXT_ALIGN_CENTER, b.w - 6, 0);
         }
         if (show_progress && item->progress_percent > 0) {
-            SDL_Rect pbg = { pr.x + 8, pr.y + pr.h - 12, pr.w - 16, 6 };
+            SDL_Rect pbg = { r.x + 10, r.y + r.h - 14, r.w - 20, 6 };
             ui_fill_rounded_rect(ren, pbg, 3, (SDL_Color){ 0, 0, 0, 195 });
             int fw = (pbg.w * item->progress_percent) / 100;
             if (fw < 8) fw = 8;
@@ -865,21 +961,6 @@ static void draw_unfold_compact_card(SDL_Renderer *ren, TextEngine *te,
     if (hovered_ring) {
         ui_stroke_rounded_rect(ren, r, 14, 5, COL_WHITE);
     }
-}
-
-static void build_rounded_slices(SDL_Rect r, int rad, SDL_Rect slices[5]) {
-    if (rad < 2) rad = 2;
-    if (rad > r.w / 2) rad = r.w / 2;
-    if (rad > r.h / 2) rad = r.h / 2;
-    int m = (int)ceilf((float)rad * 0.35f);
-    if (m < 2) m = 2;
-    if (m >= rad) m = rad - 1;
-
-    slices[0] = (SDL_Rect){ r.x + rad, r.y + 2,         r.w - rad * 2, m - 2 };
-    slices[1] = (SDL_Rect){ r.x + m,   r.y + m,         r.w - m * 2,   rad - m };
-    slices[2] = (SDL_Rect){ r.x + 2,   r.y + rad,       r.w - 4,       r.h - rad * 2 };
-    slices[3] = (SDL_Rect){ r.x + m,   r.y + r.h - rad, r.w - m * 2,   rad - m };
-    slices[4] = (SDL_Rect){ r.x + rad, r.y + r.h - m,   r.w - rad * 2, m - 2 };
 }
 
 static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
@@ -937,7 +1018,7 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
 
         if (!is_show_more && item && item->frost_tex) {
             SDL_SetTextureColorMod(item->frost_tex, 255, 255, 255);
-            SDL_SetTextureAlphaMod(item->frost_tex, 255);
+            SDL_SetTextureAlphaMod(item->frost_tex, card_tex_alpha(item));
             SDL_RenderCopy(ren, item->frost_tex, NULL, &r);
         }
 
@@ -978,7 +1059,8 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
             SDL_Rect psh = { px - 6, py + 8, pw + 12, ph + 6 };
             ui_fill_rounded_rect(ren, psh, 16, (SDL_Color){ 0, 0, 0, 120 });
             SDL_Rect pr = { px, py, pw, ph };
-            SDL_RenderCopy(ren, item->tex, NULL, &pr);
+            ui_fill_rounded_rect(ren, pr, 10, (SDL_Color){ 255, 255, 255, 16 });
+            draw_rounded_tex_clipped(ren, item->tex, pr, 10, card_tex_alpha(item), &inner_clip);
             ui_stroke_rounded_rect(ren, pr, 10, 1, (SDL_Color){ 255, 255, 255, 48 });
         }
     } else if (is_show_more && art_w > 80) {
@@ -1010,7 +1092,11 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
             if (tlines < 1) tlines = 1;
             int meta_y = r.y + 28 + tlines * 50;
 
-            /* (2) Metadata chip line: مسلسل / فيلم · السنة · ★ التقييم · المدة */
+            /* (2) Metadata line (no literal star glyph) + SDF Golden Glass Rating Badge */
+            int has_stars = (item->stars && item->stars[0]);
+            int meta_max_w = has_stars ? (tw - 102) : tw;
+            if (meta_max_w < 120) meta_max_w = tw;
+
             char meta[192] = "";
             size_t mpos = 0;
             const char *kind_str = (item->kind == 3) ? "سلسلة" : ((item->kind == 2) ? "مسلسل" : "فيلم");
@@ -1018,22 +1104,24 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
             if (item->year && item->year[0] && mpos < sizeof(meta)) {
                 mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "  ·  %s", item->year);
             }
-            if (item->stars && item->stars[0] && mpos < sizeof(meta)) {
-                mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "  ·  ★ %s", item->stars);
-            }
             if (item->duration_min > 0 && mpos < sizeof(meta)) {
                 snprintf(meta + mpos, sizeof(meta) - mpos, "  ·  %d د", item->duration_min);
             }
-            text_draw_w(te, meta, rx, meta_y, 24, TEXT_WEIGHT_MEDIUM,
-                        (SDL_Color){ 232, 234, 242, sub_a }, TEXT_ALIGN_RIGHT, tw, 0);
+            text_draw_w(te, meta, rx, meta_y + 2, 24, TEXT_WEIGHT_MEDIUM,
+                        (SDL_Color){ 232, 234, 242, sub_a }, TEXT_ALIGN_RIGHT, meta_max_w, 0);
+
+            if (has_stars && tw >= 240) {
+                SDL_Rect sr_pill = { r.x + 24, meta_y - 2, 88, 32 };
+                draw_rating_pill(ren, te, sr_pill, item->stars, ta);
+            }
 
             /* (3) Short synopsis (3-4 wrapped lines from lazy allVideoInfo cache) */
-            int syn_y = meta_y + 38;
-            int max_syn_lines = (tlines >= 2) ? 3 : 4;
+            int syn_y = meta_y + 40;
+            int max_syn_lines = (tlines >= 2) ? 2 : 3;
             if (item->story && item->story[0]) {
-                draw_wrapped_text(te, item->story, rx, syn_y, 22, TEXT_WEIGHT_REGULAR,
+                draw_wrapped_text(te, item->story, rx, syn_y, 24, TEXT_WEIGHT_REGULAR,
                                   (SDL_Color){ 218, 222, 234, syn_a },
-                                  tw, max_syn_lines, 30, 0);
+                                  tw, max_syn_lines, 33, 0);
             }
 
             /* (4) Primary action badge at bottom + watch progress bar for CW items */
@@ -1085,8 +1173,9 @@ static void draw_unfold_expanded_unit(SDL_Renderer *ren, TextEngine *te,
 }
 
 static void render_home_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) {
+    SDL_Color amb = ui_ambient_color(&m->ambient, 255);
     if (m->home_failed && m->home_row_count == 0) {
-        draw_error_with_retry(ren, te, m->home_error, !m->sidebar_focused);
+        draw_error_with_retry(ren, te, m->home_error, !m->sidebar_focused, amb);
         return;
     }
 
@@ -1176,7 +1265,7 @@ static void render_home_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel
                                               show_prog, is_more, stage_clip);
                 } else {
                     draw_unfold_compact_card(ren, te, cv, cr, (c == ptr_c || c == foc_c),
-                                             show_prog, is_more);
+                                             show_prog, is_more, stage_clip);
                 }
             }
         }
@@ -1193,9 +1282,9 @@ static void render_infinite_grid(SDL_Renderer *ren, TextEngine *te,
                                  int sel_idx, int grid_focused,
                                  float scroll_y, int top_y,
                                  int loading, int has_more, int failed, const char *err,
-                                 const char *empty_msg) {
+                                 const char *empty_msg, SDL_Color amb) {
     if (failed && count == 0) {
-        draw_error_with_retry(ren, te, err, grid_focused);
+        draw_error_with_retry(ren, te, err, grid_focused, amb);
         return;
     }
 
@@ -1214,7 +1303,7 @@ static void render_infinite_grid(SDL_Renderer *ren, TextEngine *te,
                 int y = top_y + row * (GRID_CARD_H + GRID_GAP_Y) - (int)roundf(scroll_y);
                 if (y + GRID_CARD_H < top_y - 40 || y > 1120) continue;
                 SDL_Rect cr = { x, y, GRID_CARD_W, GRID_CARD_H };
-                draw_poster_card(ren, te, &items[i], cr, is_foc, items[i].progress_percent > 0);
+                draw_poster_card(ren, te, &items[i], cr, is_foc, items[i].progress_percent > 0, amb, &clip);
             }
         }
         int total_rows = (count + GRID_COLS - 1) / GRID_COLS;
@@ -1244,6 +1333,7 @@ static void render_infinite_grid(SDL_Renderer *ren, TextEngine *te,
 }
 
 static void render_browse_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) {
+    SDL_Color amb = ui_ambient_color(&m->ambient, 255);
     char hdr[160];
     if (m->grid_count > 0) {
         snprintf(hdr, sizeof(hdr), "%.120s   (%d%s)",
@@ -1259,8 +1349,7 @@ static void render_browse_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
 
     if (m->grid_show_back) {
         SDL_Rect br = hui_grid_back_rect();
-        ui_fill_rounded_rect(ren, br, 16, COL_SURFACE);
-        ui_stroke_rounded_rect(ren, br, 16, 1, (SDL_Color){ 255, 255, 255, 42 });
+        ui_fx_draw_glass_pill(ren, br, 34, 0.90f, amb, 0.0f);
         draw_hui_icon(ren, HUI_ICON_BACK, br.x + 38, br.y + br.h / 2, 30, COL_WHITE);
         text_draw_mid_w(te, "رجوع", br.x + br.w - 28, br.y + br.h / 2, 28,
                         TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, br.w - 72, 0);
@@ -1269,26 +1358,31 @@ static void render_browse_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
     if (m->grid_loading && m->grid_count > 0) {
         text_draw_w(te, "جاري تحميل المزيد...",
                     m->grid_show_back ? (CONTENT_X + 200) : CONTENT_X,
-                    136, 28, TEXT_WEIGHT_MEDIUM, COL_ACCENT, TEXT_ALIGN_LEFT, 420, 0);
+                    136, 28, TEXT_WEIGHT_MEDIUM, amb, TEXT_ALIGN_LEFT, 420, 0);
     }
 
     render_infinite_grid(ren, te, m->grid_items, m->grid_count, m->grid_sel_idx,
                          !m->sidebar_focused, m->grid_scroll_y, BROWSE_TOP_Y,
                          m->grid_loading, m->grid_has_more, m->grid_failed, m->grid_error,
-                         "لا توجد أعمال متاحة حالياً");
+                         "لا توجد أعمال متاحة حالياً", amb);
 }
 
 static void render_search_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) {
+    SDL_Color amb = ui_ambient_color(&m->ambient, 255);
     int in_foc = (!m->sidebar_focused && m->search_zone == 0 && m->search_sub_col == 0);
     int cl_foc = (!m->sidebar_focused && m->search_zone == 0 && m->search_sub_col == 1);
 
     SDL_Rect in_r = hui_search_input_rect();
-    ui_fill_rounded_rect(ren, in_r, 18, in_foc ? COL_WHITE : (SDL_Color){ 255, 255, 255, 22 });
-    if (m->search_ime_active) ui_stroke_rounded_rect(ren, in_r, 18, 3, COL_ACCENT);
-    else if (!in_foc) ui_stroke_rounded_rect(ren, in_r, 18, 1, (SDL_Color){ 255, 255, 255, 38 });
+    if (in_foc) {
+        ui_fx_draw_focus_pill(ren, in_r, 24, amb, 1.0f, 1.0f);
+    } else {
+        ui_fx_draw_glass_pill(ren, in_r, 24, 0.90f, amb, 0.0f);
+    }
+    if (m->search_ime_active) {
+        ui_stroke_rounded_rect(ren, in_r, 24, 3, in_foc ? COL_WHITE : amb);
+    }
 
-    SDL_Color in_fg = in_foc ? COL_DARK_FG : COL_WHITE;
-    draw_hui_icon(ren, HUI_ICON_SEARCH, in_r.x + in_r.w - 44, in_r.y + in_r.h / 2, 34, in_fg);
+    draw_hui_icon(ren, HUI_ICON_SEARCH, in_r.x + in_r.w - 44, in_r.y + in_r.h / 2, 34, COL_WHITE);
 
     char display_q[320] = "";
     int has_q = (m->search_query && m->search_query[0]) ||
@@ -1300,39 +1394,46 @@ static void render_search_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
                  m->search_editing ? m->search_editing : "",
                  blink ? "|" : "");
         text_draw_mid_w(te, display_q, in_r.x + in_r.w - 86, in_r.y + in_r.h / 2,
-                        34, TEXT_WEIGHT_BOLD, in_fg, TEXT_ALIGN_RIGHT, in_r.w - 110, 0);
+                        34, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, in_r.w - 110, 0);
     } else {
         const char *ph = m->search_ime_active
             ? "اكتب للبحث عبر لوحة مفاتيح النظام (عربي / English)..."
             : "اضغط OK لفتح لوحة المفاتيح والبحث في كل أعمال شبكتي...";
         text_draw_mid_w(te, ph, in_r.x + in_r.w - 86, in_r.y + in_r.h / 2,
                         30, TEXT_WEIGHT_REGULAR,
-                        in_foc ? (SDL_Color){ 60, 64, 76, 255 } : COL_TEXT_SUB,
+                        in_foc ? (SDL_Color){ 255, 255, 255, 224 } : COL_TEXT_SUB,
                         TEXT_ALIGN_RIGHT, in_r.w - 110, 0);
     }
 
     SDL_Rect cl_base = hui_search_clear_rect();
-    SDL_Rect cl_r = cl_foc ? scale_rect_c(cl_base, 1.08f) : cl_base;
-    ui_fill_rounded_rect(ren, cl_r, 18, cl_foc ? COL_WHITE : (SDL_Color){ 255, 255, 255, 22 });
-    if (!cl_foc) ui_stroke_rounded_rect(ren, cl_r, 18, 1, (SDL_Color){ 255, 255, 255, 38 });
-    SDL_Color cl_fg = cl_foc ? COL_DARK_FG : COL_WHITE;
-    draw_hui_icon(ren, HUI_ICON_CLEAR, cl_r.x + cl_r.w - 38, cl_r.y + cl_r.h / 2, 28, cl_fg);
+    SDL_Rect cl_r = cl_foc ? scale_rect_c(cl_base, 1.06f) : cl_base;
+    if (cl_foc) {
+        ui_fx_draw_focus_pill(ren, cl_r, 42, amb, 1.0f, 1.0f);
+    } else {
+        ui_fx_draw_glass_pill(ren, cl_r, 42, 0.90f, amb, 0.0f);
+    }
+    draw_hui_icon(ren, HUI_ICON_CLEAR, cl_r.x + cl_r.w - 38, cl_r.y + cl_r.h / 2, 28, COL_WHITE);
     text_draw_mid_w(te, "مسح", cl_r.x + cl_r.w - 72, cl_r.y + cl_r.h / 2,
-                    30, TEXT_WEIGHT_BOLD, cl_fg, TEXT_ALIGN_RIGHT, cl_r.w - 84, 0);
+                    30, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, cl_r.w - 84, 0);
 
     static const char *const flabels[3] = { "الكل", "أفلام", "مسلسلات" };
     for (int f = 0; f < 3; f++) {
         SDL_Rect fb = hui_search_filter_rect(f);
         int foc = (!m->sidebar_focused && m->search_zone == 1 && m->search_sub_col == f);
         int active = ((int)m->search_filter == f);
-        SDL_Rect r = foc ? scale_rect_c(fb, 1.08f) : fb;
-        SDL_Color bg = foc ? COL_WHITE : (active ? COL_ACCENT : COL_SURFACE);
-        SDL_Color fg = foc ? COL_DARK_FG : COL_WHITE;
-        ui_fill_rounded_rect(ren, r, 16, bg);
-        if (!foc && !active) ui_stroke_rounded_rect(ren, r, 16, 1, (SDL_Color){ 255, 255, 255, 36 });
+        SDL_Rect r = foc ? scale_rect_c(fb, 1.06f) : fb;
+        if (foc) {
+            ui_fx_draw_focus_pill(ren, r, 36, amb, 1.0f, 1.0f);
+        } else {
+            ui_fx_draw_glass_pill(ren, r, 36, active ? 0.96f : 0.88f, amb, 0.0f);
+            if (active) {
+                ui_fill_rounded_rect(ren, r, 36, (SDL_Color){ amb.r, amb.g, amb.b, 92 });
+                ui_stroke_rounded_rect(ren, r, 36, 1, (SDL_Color){ 255, 255, 255, 96 });
+            }
+        }
         text_draw_mid_w(te, flabels[f], r.x + r.w / 2, r.y + r.h / 2, 30,
                         (foc || active) ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                        fg, TEXT_ALIGN_CENTER, r.w - 24, 0);
+                        COL_WHITE, TEXT_ALIGN_CENTER, r.w - 24, 0);
     }
 
     if (m->search_loading && m->search_count > 0) {
@@ -1352,18 +1453,33 @@ static void render_search_screen(SDL_Renderer *ren, TextEngine *te, const HuiMod
                          !m->sidebar_focused && m->search_zone == 2,
                          m->search_scroll_y, SRCH_GRID_TOP_Y,
                          m->search_loading, m->search_has_more, m->search_failed, m->search_error,
-                         empty_msg);
+                         empty_msg, amb);
 }
 
 /* ============================================================================
- * Universal Title Detail Page (Movies + Series)
+ * Universal Title Detail Page (Movies + Series — Origin Liquid Glass)
  * ============================================================================ */
 static void render_sd_recs_row(SDL_Renderer *ren, TextEngine *te,
-                               const HuiModel *m, int hdr_y) {
+                               const HuiModel *m, int hdr_y,
+                               SDL_Color amb, const SDL_Rect *outer_clip) {
     if (hdr_y > 1100 || hdr_y + 46 + SD_REC_H < 540) return;
     text_draw_w(te, "أعمال مشابهة", 1920 - 96, hdr_y, 32, TEXT_WEIGHT_BOLD,
-                COL_WHITE, TEXT_ALIGN_RIGHT, 1728, 0);
+                COL_WHITE, TEXT_ALIGN_RIGHT, 1520, 0);
+    if (m->sd_zone == 5 && m->sd_rec_count > 0) {
+        int cur = m->sd_rec_sel;
+        if (cur < 0) cur = 0;
+        if (cur >= m->sd_rec_count) cur = m->sd_rec_count - 1;
+        char cnt_buf[32];
+        snprintf(cnt_buf, sizeof(cnt_buf), "%d / %d", cur + 1, m->sd_rec_count);
+        text_draw_w(te, cnt_buf, 96, hdr_y + 8, 22, TEXT_WEIGHT_MEDIUM,
+                    (SDL_Color){ 255, 255, 255, 135 }, TEXT_ALIGN_LEFT, 160, 0);
+    }
     int cards_y = hdr_y + 46;
+    SDL_Rect rec_clip = { 72, cards_y - 24, 1920 - 144, SD_REC_H + 48 };
+    SDL_Rect eff_clip = outer_clip ? intersect_rect(rec_clip, *outer_clip) : rec_clip;
+    if (eff_clip.w <= 0 || eff_clip.h <= 0) return;
+    SDL_RenderSetClipRect(ren, &eff_clip);
+
     int foc_i = (m->sd_zone == 5) ? m->sd_rec_sel : -1;
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < m->sd_rec_count; i++) {
@@ -1372,91 +1488,113 @@ static void render_sd_recs_row(SDL_Renderer *ren, TextEngine *te,
             int x = 96 + i * (SD_REC_W + SD_REC_GAP) - (int)roundf(m->sd_rec_scroll_x);
             if (x + SD_REC_W < 72 || x > 1940) continue;
             SDL_Rect cr = { x, cards_y, SD_REC_W, SD_REC_H };
-            draw_poster_card(ren, te, &m->sd_recs[i], cr, is_foc, m->sd_recs[i].progress_percent > 0);
+            draw_poster_card(ren, te, &m->sd_recs[i], cr, is_foc,
+                             m->sd_recs[i].progress_percent > 0, amb, &eff_clip);
         }
     }
+    SDL_RenderSetClipRect(ren, outer_clip);
 }
 
 static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) {
-    SDL_Rect hdr_panel = { 80, 38, 1920 - 160, 512 };
-    ui_fill_rounded_rect(ren, hdr_panel, 24, (SDL_Color){ 17, 19, 28, 212 });
-    ui_stroke_rounded_rect(ren, hdr_panel, 24, 1, (SDL_Color){ 255, 255, 255, 36 });
+    SDL_Color amb = ui_ambient_color(&m->ambient, 255);
 
-    /* Zone 0: Back button (80x80) */
+    /* Atmospheric Frosted Backdrop melting smoothly into #0E0F14 below y = 600 */
+    SDL_Rect bd_r = { 0, 0, 1920, 620 };
+    if (m->sd_series.frost_tex) {
+        SDL_SetTextureColorMod(m->sd_series.frost_tex, 255, 255, 255);
+        SDL_SetTextureAlphaMod(m->sd_series.frost_tex, 72);
+        SDL_RenderCopy(ren, m->sd_series.frost_tex, NULL, &bd_r);
+    }
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, 14, 15, 20, 72);
+    SDL_RenderFillRect(ren, &bd_r);
+    SDL_Rect bd_fade = { 0, 260, 1920, 360 };
+    ui_fx_draw_vscrim(ren, bd_fade, (SDL_Color){ 14, 15, 20, 255 }, 0);
+
+    /* Zone 0: Liquid-Glass Back Button (80x80) */
     SDL_Rect back_b = hui_sd_back_rect();
     int back_foc = (m->sd_zone == 0);
-    SDL_Rect back_r = back_foc ? scale_rect_c(back_b, 1.1f) : back_b;
+    SDL_Rect back_r = back_foc ? scale_rect_c(back_b, 1.08f) : back_b;
     if (back_foc) {
-        SDL_Rect sh = { back_r.x - 4, back_r.y + 6, back_r.w + 8, back_r.h + 4 };
-        ui_fill_rounded_rect(ren, sh, back_r.w / 2, COL_SHADOW);
+        ui_fx_draw_focus_pill(ren, back_r, 44, amb, 1.0f, 1.0f);
+    } else {
+        ui_fx_draw_glass_pill(ren, back_b, 40, 0.88f, amb, 0.0f);
     }
-    ui_fill_rounded_rect(ren, back_r, back_r.w / 2, back_foc ? COL_WHITE : COL_SURFACE);
     draw_hui_icon(ren, HUI_ICON_BACK, back_r.x + back_r.w / 2, back_r.y + back_r.h / 2,
-                  38, back_foc ? COL_DARK_FG : COL_WHITE);
+                  38, COL_WHITE);
 
-    /* Large sharp Poster card on the left */
+    /* Frameless Rounded Poster (112, 152, 248x372, r = 16) */
     SDL_Rect pframe = { 112, 152, 248, 372 };
-    SDL_Rect psh = { pframe.x - 6, pframe.y + 10, pframe.w + 12, pframe.h + 8 };
-    ui_fill_rounded_rect(ren, psh, 18, COL_SHADOW);
-    ui_fill_rounded_rect(ren, pframe, 14, COL_CARD_BG);
+    SDL_Rect psh = { pframe.x - 8, pframe.y + 12, pframe.w + 16, pframe.h + 10 };
+    ui_fill_rounded_rect(ren, psh, 20, (SDL_Color){ 0, 0, 0, 132 });
+    ui_fill_rounded_rect(ren, pframe, 16, (SDL_Color){ 255, 255, 255, 16 });
     if (m->sd_series.tex) {
-        SDL_Rect pr = { pframe.x + 4, pframe.y + 4, pframe.w - 8, pframe.h - 8 };
-        SDL_RenderCopy(ren, m->sd_series.tex, NULL, &pr);
+        draw_rounded_tex_clipped(ren, m->sd_series.tex, pframe, 16, card_tex_alpha(&m->sd_series), NULL);
     }
+    ui_stroke_rounded_rect(ren, pframe, 16, 1, (SDL_Color){ 255, 255, 255, 52 });
 
     int info_left = pframe.x + pframe.w + 46;
     int info_right = 1920 - 112;
     int info_w = info_right - info_left;
 
     text_draw_w(te, m->sd_series.title ? m->sd_series.title : "",
-                info_right, 62, 50, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, info_w, 1);
+                info_right, 58, 52, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, info_w, 1);
 
+    /* Glass Metadata Pills (Golden Star Rating + Language + Maturity) */
     int badge_x = info_left;
+    if (m->sd_series.stars && m->sd_series.stars[0]) {
+        SDL_Rect rr = { badge_x, 128, 98, 40 };
+        draw_rating_pill(ren, te, rr, m->sd_series.stars, 255);
+        badge_x += rr.w + 12;
+    }
     if (m->sd_age_rating && m->sd_age_rating[0]) {
-        SDL_Rect br = { badge_x, 128, 132, 42 };
-        ui_fill_rounded_rect(ren, br, 10, (SDL_Color){ 255, 75, 51, 52 });
-        ui_stroke_rounded_rect(ren, br, 10, 2, COL_ACCENT);
-        text_draw_mid_w(te, m->sd_age_rating, br.x + br.w / 2, br.y + br.h / 2, 24,
+        SDL_Rect br = { badge_x, 128, 114, 40 };
+        ui_fill_rounded_rect(ren, br, 20, (SDL_Color){ amb.r, amb.g, amb.b, 52 });
+        ui_stroke_rounded_rect(ren, br, 20, 1, (SDL_Color){ amb.r, amb.g, amb.b, 180 });
+        text_draw_mid_w(te, m->sd_age_rating, br.x + br.w / 2, br.y + br.h / 2, 22,
                         TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_CENTER, br.w - 14, 0);
-        badge_x += br.w + 14;
+        badge_x += br.w + 12;
     }
     if (m->sd_language && m->sd_language[0]) {
-        SDL_Rect lr = { badge_x, 128, 210, 42 };
-        ui_fill_rounded_rect(ren, lr, 10, (SDL_Color){ 255, 255, 255, 28 });
-        ui_stroke_rounded_rect(ren, lr, 10, 1, (SDL_Color){ 255, 255, 255, 70 });
-        text_draw_mid_w(te, m->sd_language, lr.x + lr.w / 2, lr.y + lr.h / 2, 24,
+        SDL_Rect lr = { badge_x, 128, 196, 40 };
+        ui_fill_rounded_rect(ren, lr, 20, (SDL_Color){ 255, 255, 255, 24 });
+        ui_stroke_rounded_rect(ren, lr, 20, 1, (SDL_Color){ 255, 255, 255, 58 });
+        text_draw_mid_w(te, m->sd_language, lr.x + lr.w / 2, lr.y + lr.h / 2, 22,
                         TEXT_WEIGHT_MEDIUM, COL_WHITE, TEXT_ALIGN_CENTER, lr.w - 16, 0);
-        badge_x += lr.w + 14;
+        badge_x += lr.w + 12;
     }
     int meta_w = info_right - badge_x;
-    if (meta_w < 300) meta_w = 300;
+    if (meta_w < 260) meta_w = 260;
 
     char meta[256] = "";
     size_t mpos = 0;
     int is_series = (m->sd_series.kind == 2);
     mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "%s", is_series ? "مسلسل" : "فيلم");
     if (m->sd_series.year && m->sd_series.year[0] && mpos < sizeof(meta)) {
-        mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "   •   %s", m->sd_series.year);
-    }
-    if (m->sd_series.stars && m->sd_series.stars[0] && mpos < sizeof(meta)) {
-        mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "   •   ★ %s", m->sd_series.stars);
+        mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "   ·   %s", m->sd_series.year);
     }
     if (m->sd_duration_min > 0 && mpos < sizeof(meta)) {
-        mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "   •   %d دقيقة", m->sd_duration_min);
+        mpos += (size_t)snprintf(meta + mpos, sizeof(meta) - mpos, "   ·   %d دقيقة", m->sd_duration_min);
     }
     if (is_series && m->sd_season_count > 0 && mpos < sizeof(meta)) {
-        snprintf(meta + mpos, sizeof(meta) - mpos, "   •   %d مواسم", m->sd_season_count);
+        snprintf(meta + mpos, sizeof(meta) - mpos, "   ·   %d مواسم", m->sd_season_count);
     }
-    text_draw_w(te, meta, info_right, 134, 30, TEXT_WEIGHT_MEDIUM, COL_TEXT_SUB, TEXT_ALIGN_RIGHT, meta_w, 0);
+    text_draw_w(te, meta, info_right, 132, 28, TEXT_WEIGHT_MEDIUM, COL_TEXT_SUB, TEXT_ALIGN_RIGHT, meta_w, 0);
 
     if (m->sd_genres && m->sd_genres[0]) {
-        text_draw_w(te, m->sd_genres, info_right, 180, 28, TEXT_WEIGHT_MEDIUM,
-                    (SDL_Color){ 255, 138, 120, 255 }, TEXT_ALIGN_RIGHT, info_w, 0);
+        SDL_Color genre_col = {
+            clamp_u8((int)roundf((float)amb.r * 0.55f + 255.0f * 0.45f)),
+            clamp_u8((int)roundf((float)amb.g * 0.55f + 255.0f * 0.45f)),
+            clamp_u8((int)roundf((float)amb.b * 0.55f + 255.0f * 0.45f)),
+            255
+        };
+        text_draw_w(te, m->sd_genres, info_right, 186, 26, TEXT_WEIGHT_MEDIUM,
+                    genre_col, TEXT_ALIGN_RIGHT, info_w, 0);
     }
 
     if (m->sd_story && m->sd_story[0]) {
-        draw_wrapped_text(te, m->sd_story, info_right, 220, 26, TEXT_WEIGHT_REGULAR,
-                          (SDL_Color){ 226, 228, 236, 255 }, info_w, 4, 36, 0);
+        draw_wrapped_text(te, m->sd_story, info_right, 226, 26, TEXT_WEIGHT_REGULAR,
+                          (SDL_Color){ 255, 255, 255, 216 }, info_w, 4, 36, 0);
     } else if (m->sd_info_loading) {
         text_draw_w(te, "جاري تحميل تفاصيل العمل...", info_right, 240, 28,
                     TEXT_WEIGHT_REGULAR, COL_TEXT_SUB, TEXT_ALIGN_RIGHT, info_w, 0);
@@ -1465,16 +1603,20 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
                     TEXT_WEIGHT_REGULAR, COL_TEXT_SUB, TEXT_ALIGN_RIGHT, info_w, 0);
     }
 
+    /* Zone 2: Glass Cast / Staff Capsules (r = 26) + 72px Left-Edge Melt Ramp */
     if (m->sd_staff_count > 0 && m->sd_staff) {
-        SDL_Rect st_clip = { info_left - 8, SD_STAFF_Y - 8, info_w + 16, SD_STAFF_H + 16 };
+        SDL_Rect st_clip = { info_left - 8, SD_STAFF_Y - 12, info_w + 16, SD_STAFF_H + 24 };
         SDL_RenderSetClipRect(ren, &st_clip);
         for (int i = 0; i < m->sd_staff_count; i++) {
             SDL_Rect base_r = hui_sd_staff_chip_rect(i, m->sd_staff_scroll_x);
             if (base_r.x + base_r.w < info_left - 24 || base_r.x > info_right + 24) continue;
             int foc = (m->sd_zone == 2 && m->sd_staff_sel == i);
-            SDL_Rect r = foc ? scale_rect_c(base_r, 1.05f) : base_r;
-            ui_fill_rounded_rect(ren, r, 14, foc ? COL_WHITE : (SDL_Color){ 255, 255, 255, 24 });
-            if (!foc) ui_stroke_rounded_rect(ren, r, 14, 1, (SDL_Color){ 255, 255, 255, 50 });
+            SDL_Rect r = foc ? scale_rect_c(base_r, 1.04f) : base_r;
+            if (foc) {
+                ui_fx_draw_focus_pill(ren, r, 26, amb, 1.0f, 1.0f);
+            } else {
+                ui_fx_draw_glass_pill(ren, r, 26, 0.88f, amb, 0.0f);
+            }
             char chip_lbl[192];
             if (m->sd_staff[i].role[0]) {
                 snprintf(chip_lbl, sizeof(chip_lbl), "%.95s  •  %.47s",
@@ -1484,8 +1626,11 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
             }
             text_draw_mid_w(te, chip_lbl, r.x + r.w / 2, r.y + r.h / 2, 23,
                             foc ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                            foc ? COL_DARK_FG : COL_WHITE,
-                            TEXT_ALIGN_CENTER, r.w - 20, 0);
+                            COL_WHITE, TEXT_ALIGN_CENTER, r.w - 24, 0);
+        }
+        if (hui_sd_staff_chip_rect(m->sd_staff_count - 1, m->sd_staff_scroll_x).x < info_left) {
+            SDL_Rect st_fade = { info_left - 8, SD_STAFF_Y - 10, 72, SD_STAFF_H + 20 };
+            ui_fx_draw_melt_ramp(ren, st_fade, (SDL_Color){ 14, 15, 20, 150 }, 0);
         }
         SDL_RenderSetClipRect(ren, NULL);
     } else if (m->sd_actors && m->sd_actors[0]) {
@@ -1495,47 +1640,41 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
                     COL_TEXT_SUB, TEXT_ALIGN_RIGHT, info_w, 0);
     }
 
+    /* Zone 1: Liquid-Glass Primary Play CTA (380x80 at y = 456, r = 40) */
     SDL_Rect play_b = hui_sd_play_rect();
     int play_foc = (m->sd_zone == 1);
-    SDL_Rect play_r = play_foc ? scale_rect_c(play_b, 1.08f) : play_b;
+    SDL_Rect play_r = play_foc ? scale_rect_c(play_b, 1.06f) : play_b;
     if (play_foc) {
-        SDL_Rect sh = { play_r.x - 6, play_r.y + 8, play_r.w + 12, play_r.h + 8 };
-        ui_fill_rounded_rect(ren, sh, 18, COL_SHADOW);
+        ui_fx_draw_focus_pill(ren, play_r, 40, amb, 1.0f, 1.0f);
+    } else {
+        ui_fx_draw_glass_pill(ren, play_r, 40, 1.02f, amb, 0.0f);
+        ui_fill_rounded_rect(ren, play_r, 40, (SDL_Color){ amb.r, amb.g, amb.b, 86 });
+        ui_stroke_rounded_rect(ren, play_r, 40, 1, (SDL_Color){ 255, 255, 255, 96 });
     }
-    ui_fill_rounded_rect(ren, play_r, 16, play_foc ? COL_WHITE : COL_ACCENT);
-    SDL_Color pfg = play_foc ? COL_DARK_FG : COL_WHITE;
-    draw_hui_icon(ren, HUI_ICON_PLAY, play_r.x + 48, play_r.y + play_r.h / 2, 34, pfg);
+    draw_hui_icon(ren, HUI_ICON_PLAY, play_r.x + 48, play_r.y + play_r.h / 2, 34, COL_WHITE);
     const char *plbl = (m->sd_play_label && m->sd_play_label[0])
         ? m->sd_play_label : (is_series ? "تشغيل الحلقة 1" : "تشغيل الآن");
     text_draw_mid_w(te, plbl, play_r.x + play_r.w - 30, play_r.y + play_r.h / 2, 32,
-                    TEXT_WEIGHT_BOLD, pfg, TEXT_ALIGN_RIGHT, play_r.w - 92, 0);
+                    TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, play_r.w - 92, 0);
 
+    /* Sleek Glass Progress Capsule (track + ambient fill bar only) */
     if (m->sd_resume_percent > 0 && !is_series) {
-        SDL_Rect prog_box = { play_b.x - 360, play_b.y + 18, 328, 44 };
-        ui_fill_rounded_rect(ren, prog_box, 12, (SDL_Color){ 255, 255, 255, 18 });
-        char pl[64];
-        snprintf(pl, sizeof(pl), "تمت مشاهدة %d%%", m->sd_resume_percent);
-        text_draw_mid_w(te, pl, prog_box.x + prog_box.w / 2, prog_box.y + 16, 26,
-                        TEXT_WEIGHT_MEDIUM, COL_TEXT_SUB, TEXT_ALIGN_CENTER, prog_box.w - 20, 0);
-        SDL_Rect pbg = { prog_box.x + 16, prog_box.y + 34, prog_box.w - 32, 6 };
-        ui_fill_rounded_rect(ren, pbg, 3, (SDL_Color){ 255, 255, 255, 40 });
+        SDL_Rect prog_box = { play_b.x - 270, play_b.y + 26, 240, 28 };
+        ui_fx_draw_glass_pill(ren, prog_box, 14, 0.88f, amb, 0.0f);
+        SDL_Rect pbg = { prog_box.x + 12, prog_box.y + 10, prog_box.w - 24, 8 };
+        ui_fill_rounded_rect(ren, pbg, 4, (SDL_Color){ 255, 255, 255, 44 });
         int fw = (pbg.w * m->sd_resume_percent) / 100;
         if (fw < 10) fw = 10;
         if (fw > pbg.w) fw = pbg.w;
         SDL_Rect pfg_r = { pbg.x, pbg.y, fw, pbg.h };
-        ui_fill_rounded_rect(ren, pfg_r, 3, COL_ACCENT);
+        ui_fill_rounded_rect(ren, pfg_r, 4, amb);
     }
 
     if (!is_series && m->sd_season_count == 0 && !m->sd_loading) {
-        SDL_Rect hint_r = { 80, 566, 1920 - 160, 48 };
-        ui_fill_rounded_rect(ren, hint_r, 12, (SDL_Color){ 16, 18, 26, 180 });
-        text_draw_mid_w(te, "اضغط OK على زر التشغيل لبدء الفيلم فوراً مع الترجمة العربية وخيارات الجودة",
-                        hint_r.x + hint_r.w / 2, hint_r.y + hint_r.h / 2, 24,
-                        TEXT_WEIGHT_MEDIUM, COL_TEXT_SUB, TEXT_ALIGN_CENTER, hint_r.w - 48, 0);
         if (m->sd_rec_count > 0 && m->sd_recs) {
-            render_sd_recs_row(ren, te, m, sd_recs_header_y(m));
+            render_sd_recs_row(ren, te, m, sd_recs_header_y(m), amb, NULL);
         } else if (m->sd_rec_loading) {
-            text_draw_mid_w(te, "جاري تحميل أعمال مشابهة...", 960, 760, 28,
+            text_draw_mid_w(te, "جاري تحميل أعمال مشابهة...", 960, 740, 28,
                             TEXT_WEIGHT_REGULAR, COL_TEXT_SUB, TEXT_ALIGN_CENTER, 700, 0);
         }
         return;
@@ -1543,7 +1682,7 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
 
     if (m->sd_failed) {
         draw_error_with_retry(ren, te, m->sd_error ? m->sd_error : "تعذر تحميل المواسم والحلقات",
-                              m->sd_zone > 2);
+                              m->sd_zone > 2, amb);
         return;
     }
     if (m->sd_loading) {
@@ -1552,26 +1691,34 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
         return;
     }
 
-    SDL_Rect sclip = { 80, 554, 1920 - 160, 92 };
+    /* Zone 3: Glass Season Tabs (r = 34) */
+    SDL_Rect sclip = { 80, 550, 1920 - 160, 102 };
     SDL_RenderSetClipRect(ren, &sclip);
     for (int s = 0; s < m->sd_season_count; s++) {
         SDL_Rect base_r = hui_sd_season_tab_rect(s, m->sd_season_scroll_x);
         if (base_r.x + base_r.w < 60 || base_r.x > 1940) continue;
         int foc = (m->sd_zone == 3 && m->sd_active_season_idx == s);
         int active = (m->sd_active_season_idx == s);
-        SDL_Rect r = foc ? scale_rect_c(base_r, 1.07f) : base_r;
-        SDL_Color bg = foc ? COL_WHITE : (active ? COL_ACCENT : COL_SURFACE);
-        SDL_Color fg = foc ? COL_DARK_FG : COL_WHITE;
-        ui_fill_rounded_rect(ren, r, 14, bg);
+        SDL_Rect r = foc ? scale_rect_c(base_r, 1.06f) : base_r;
+        if (foc) {
+            ui_fx_draw_focus_pill(ren, r, 34, amb, 1.0f, 1.0f);
+        } else {
+            ui_fx_draw_glass_pill(ren, r, 34, active ? 0.96f : 0.88f, amb, 0.0f);
+            if (active) {
+                ui_fill_rounded_rect(ren, r, 34, (SDL_Color){ amb.r, amb.g, amb.b, 86 });
+                ui_stroke_rounded_rect(ren, r, 34, 1, (SDL_Color){ 255, 255, 255, 92 });
+            }
+        }
         char slbl[48];
         snprintf(slbl, sizeof(slbl), "الموسم %d", m->sd_seasons ? m->sd_seasons[s] : (s + 1));
         text_draw_mid_w(te, slbl, r.x + r.w / 2, r.y + r.h / 2, 28,
                         (foc || active) ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                        fg, TEXT_ALIGN_CENTER, r.w - 18, 0);
+                        COL_WHITE, TEXT_ALIGN_CENTER, r.w - 18, 0);
     }
     SDL_RenderSetClipRect(ren, NULL);
 
-    SDL_Rect clip = { 72, SD_EP_TOP_Y - 10, 1920 - 144, 1080 - SD_EP_TOP_Y + 10 };
+    /* Zone 4: Glass Episode Cards (396x122, r = 18) */
+    SDL_Rect clip = { 72, SD_EP_TOP_Y - 12, 1920 - 144, 1080 - SD_EP_TOP_Y + 12 };
     SDL_RenderSetClipRect(ren, &clip);
 
     if (m->sd_episode_count > 0 && m->sd_episodes) {
@@ -1587,37 +1734,35 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
                 if (y + SD_EP_H < SD_EP_TOP_Y - 30 || y > 1100) continue;
 
                 SDL_Rect base_r = { x, y, SD_EP_W, SD_EP_H };
-                SDL_Rect r = is_foc ? scale_rect_c(base_r, 1.06f) : base_r;
+                SDL_Rect r = is_foc ? scale_rect_c(base_r, 1.05f) : base_r;
+                ui_fx_draw_glass_pill(ren, r, 18, is_foc ? 1.18f : 0.88f, amb, 0.0f);
                 if (is_foc) {
-                    SDL_Rect sh = { r.x - 4, r.y + 6, r.w + 8, r.h + 4 };
-                    ui_fill_rounded_rect(ren, sh, 16, COL_SHADOW);
+                    ui_fill_rounded_rect(ren, r, 18, (SDL_Color){ amb.r, amb.g, amb.b, 56 });
+                    ui_stroke_rounded_rect(ren, r, 18, 4, COL_WHITE);
                 }
-                ui_fill_rounded_rect(ren, r, 14, is_foc ? COL_WHITE : (SDL_Color){ 22, 24, 34, 225 });
-                if (!is_foc) ui_stroke_rounded_rect(ren, r, 14, 1, (SDL_Color){ 255, 255, 255, 28 });
 
                 const HuiCardView *ep = &m->sd_episodes[i];
-                SDL_Color fg = is_foc ? COL_DARK_FG : COL_WHITE;
-                SDL_Color sub = is_foc ? (SDL_Color){ 60, 64, 76, 255 } : COL_TEXT_SUB;
+                SDL_Color sub = is_foc ? (SDL_Color){ 255, 255, 255, 224 } : COL_TEXT_SUB;
                 draw_hui_icon(ren, HUI_ICON_PLAY, r.x + 42, r.y + r.h / 2, 32,
-                              is_foc ? COL_DARK_FG : COL_ACCENT);
+                              is_foc ? COL_WHITE : amb);
 
                 char ep_lbl[64];
                 snprintf(ep_lbl, sizeof(ep_lbl), "الحلقة %d",
                          ep->episode_num > 0 ? ep->episode_num : (i + 1));
                 text_draw_w(te, ep_lbl, r.x + r.w - 24, r.y + 20, 32,
-                            TEXT_WEIGHT_BOLD, fg, TEXT_ALIGN_RIGHT, r.w - 96, 0);
+                            TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 96, 0);
                 if (ep->title && ep->title[0]) {
                     text_draw_w(te, ep->title, r.x + r.w - 24, r.y + 66, 26,
                                 TEXT_WEIGHT_REGULAR, sub, TEXT_ALIGN_RIGHT, r.w - 96, 0);
                 }
                 if (ep->progress_percent > 0) {
                     SDL_Rect pbg = { r.x + 14, r.y + r.h - 12, r.w - 28, 6 };
-                    ui_fill_rounded_rect(ren, pbg, 3, (SDL_Color){ 0, 0, 0, 120 });
+                    ui_fill_rounded_rect(ren, pbg, 3, (SDL_Color){ 255, 255, 255, 42 });
                     int fw = (pbg.w * ep->progress_percent) / 100;
                     if (fw < 10) fw = 10;
                     if (fw > pbg.w) fw = pbg.w;
                     SDL_Rect pfg_r = { pbg.x, pbg.y, fw, pbg.h };
-                    ui_fill_rounded_rect(ren, pfg_r, 3, COL_ACCENT);
+                    ui_fill_rounded_rect(ren, pfg_r, 3, amb);
                 }
             }
         }
@@ -1627,16 +1772,17 @@ static void render_series_detail_screen(SDL_Renderer *ren, TextEngine *te, const
     }
 
     if (m->sd_rec_count > 0 && m->sd_recs) {
-        render_sd_recs_row(ren, te, m, sd_recs_header_y(m));
+        render_sd_recs_row(ren, te, m, sd_recs_header_y(m), amb, &clip);
     }
 
     SDL_RenderSetClipRect(ren, NULL);
 }
 
 /* ============================================================================
- * Settings Screen (Shifted cleanly below 3-capsule top bar)
+ * Settings Screen (Origin Liquid Glass below 3-capsule top bar)
  * ============================================================================ */
 static void render_settings_screen(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) {
+    SDL_Color amb = ui_ambient_color(&m->ambient, 255);
     text_draw_w(te, "الإعدادات", CONTENT_X + CONTENT_W - 222, 124, 46, TEXT_WEIGHT_BOLD,
                 COL_WHITE, TEXT_ALIGN_RIGHT, 1380, 0);
 
@@ -1652,21 +1798,19 @@ static void render_settings_screen(SDL_Renderer *ren, TextEngine *te, const HuiM
     for (int i = 0; i < 4; i++) {
         SDL_Rect base_r = hui_settings_row_rect(i);
         int foc = (!m->sidebar_focused && m->settings_sel == i);
-        SDL_Rect r = foc ? scale_rect_c(base_r, 1.04f) : base_r;
+        SDL_Rect r = foc ? scale_rect_c(base_r, 1.03f) : base_r;
         if (foc) {
-            SDL_Rect sh = { r.x - 4, r.y + 6, r.w + 8, r.h + 4 };
-            ui_fill_rounded_rect(ren, sh, 18, COL_SHADOW);
+            ui_fx_draw_focus_pill(ren, r, 24, amb, 1.0f, 1.0f);
+        } else {
+            ui_fx_draw_glass_pill(ren, r, 24, 0.88f, amb, 0.0f);
         }
-        ui_fill_rounded_rect(ren, r, 16, foc ? COL_WHITE : (SDL_Color){ 255, 255, 255, 20 });
-        if (!foc) ui_stroke_rounded_rect(ren, r, 16, 1, (SDL_Color){ 255, 255, 255, 34 });
         text_draw_mid_w(te, rows[i], r.x + r.w - 36, r.y + r.h / 2, 34,
                         foc ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                        foc ? COL_DARK_FG : COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 72, 0);
+                        COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 72, 0);
     }
 
     SDL_Rect info_r = { CONTENT_X + 222, 660, 1380, 110 };
-    ui_fill_rounded_rect(ren, info_r, 18, (SDL_Color){ 16, 18, 26, 205 });
-    ui_stroke_rounded_rect(ren, info_r, 18, 1, (SDL_Color){ 255, 255, 255, 28 });
+    ui_fx_draw_glass_pill(ren, info_r, 24, 0.85f, amb, 0.0f);
     char info[256];
     snprintf(info, sizeof(info),
              "Cinemana C (v" CINEMANA_VERSION " Origin Glass)  |  %dx%d->%dx%d  |  RAM: %.1fMB  |  Tex: %d (%.1fMB)  |  %.0f FPS",
@@ -1741,7 +1885,7 @@ static void render_topbar(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) 
                         fg, TEXT_ALIGN_RIGHT, tabs[i].w - 80, 0);
     }
 
-    /* 3. Top-Left Capsule: Focusable Settings Icon (idx 2) */
+    /* 3. Top-Left Capsule: Focusable Settings Icon (idx 2, pure 68x68 circle) */
     int set_foc = (m->sidebar_focused && m->sidebar_sel == 2);
     int set_act = (m->active_screen == HUI_SCREEN_SETTINGS);
     SDL_Rect sr = hui_sidebar_item_rect(2, 0.0f);
@@ -1750,25 +1894,17 @@ static void render_topbar(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) 
         sr.y += ny;
     }
 
-    float set_bright = set_foc ? 1.15f : (set_act ? 0.96f : 0.85f);
-    ui_fx_draw_glass_pill(ren, sr, 34, set_bright, amb, set_foc ? m->topbar_squish : 0.0f);
-
     if (set_foc) {
-        /* Vertical accent/white glass wash + bright 1.5px (2px AA) rim */
-        ui_fill_rounded_rect(ren, sr, 34, (SDL_Color){ amb.r, amb.g, amb.b, 86 });
-        SDL_Rect inner_s = { sr.x + 8, sr.y + 2, sr.w - 16, sr.h - 4 };
-        ui_fx_draw_top_sheen(ren, inner_s, 46);
-        SDL_Color rim = {
-            clamp_u8((int)amb.r + 74),
-            clamp_u8((int)amb.g + 74),
-            clamp_u8((int)amb.b + 74),
-            220
-        };
-        ui_stroke_rounded_rect(ren, sr, 34, 2, rim);
-    } else if (set_act) {
-        /* Subtle accent glass tint (0.32f alpha) when Settings is active-but-unfocused */
-        ui_fill_rounded_rect(ren, sr, 34, (SDL_Color){ amb.r, amb.g, amb.b, 82 });
-        ui_stroke_rounded_rect(ren, sr, 34, 1, (SDL_Color){ 255, 255, 255, 92 });
+        /* Use strictly-rounded focus pill (no rectangular inner sheen overflow) */
+        ui_fx_draw_focus_pill(ren, sr, 34, amb, 1.0f, 1.0f);
+    } else {
+        float set_bright = set_act ? 0.96f : 0.85f;
+        ui_fx_draw_glass_pill(ren, sr, 34, set_bright, amb, 0.0f);
+        if (set_act) {
+            /* Subtle accent glass tint when Settings is active-but-unfocused */
+            ui_fill_rounded_rect(ren, sr, 34, (SDL_Color){ amb.r, amb.g, amb.b, 82 });
+            ui_stroke_rounded_rect(ren, sr, 34, 1, (SDL_Color){ 255, 255, 255, 92 });
+        }
     }
 
     float sk = clampf01(m->topbar_settings_k);
@@ -1802,9 +1938,9 @@ void hui_render(SDL_Renderer *ren, TextEngine *te, const HuiModel *m) {
     }
 
     if (m->show_toast && m->toast_msg && m->toast_msg[0]) {
+        SDL_Color amb = ui_ambient_color(&m->ambient, 255);
         SDL_Rect tbox = { 560, 108, 800, 68 };
-        ui_fill_rounded_rect(ren, tbox, 34, COL_PANEL_BG);
-        ui_stroke_rounded_rect(ren, tbox, 34, 1, (SDL_Color){ 255, 255, 255, 48 });
+        ui_fx_draw_glass_pill(ren, tbox, 34, 1.02f, amb, 0.0f);
         text_draw_mid_w(te, m->toast_msg, 960, tbox.y + tbox.h / 2, 30,
                         TEXT_WEIGHT_MEDIUM, COL_WHITE, TEXT_ALIGN_CENTER, tbox.w - 48, 0);
     }

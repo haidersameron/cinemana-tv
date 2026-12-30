@@ -8,13 +8,14 @@
 #include <unistd.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.1.0"
+#define CINEMANA_VERSION "1.1.1"
 #endif
 
 /* Minimal libcurl ABI constants (stable across libcurl.so.4 and libcurl.so.5) */
 typedef void CURL;
 typedef struct curl_slist curl_slist;
 typedef size_t (*curl_write_cb)(char *ptr, size_t size, size_t nmemb, void *userdata);
+typedef int (*curl_progress_cb)(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow);
 
 enum {
     CURL_GLOBAL_DEFAULT_VAL = 3,
@@ -24,6 +25,8 @@ enum {
     CURLOPT_USERAGENT_VAL = 10018,
     CURLOPT_HTTPHEADER_VAL = 10023,
     CURLOPT_WRITEFUNCTION_VAL = 20011,
+    CURLOPT_NOPROGRESS_VAL = 43,
+    CURLOPT_PROGRESSFUNCTION_VAL = 20056,
     CURLOPT_POST_VAL = 47,
     CURLOPT_FOLLOWLOCATION_VAL = 52,
     CURLOPT_POSTFIELDSIZE_VAL = 60,
@@ -46,7 +49,7 @@ enum {
     CURLE_OK_VAL = 0
 };
 
-#define HTTP_POOL_SIZE 6
+#define HTTP_POOL_SIZE 10
 
 static void *g_curl_handle = NULL;
 static int (*p_global_init)(long) = NULL;
@@ -76,7 +79,13 @@ typedef struct {
     int overflow;
 } MemBuf;
 
+static int abort_on_shutdown_cb(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow) {
+    (void)clientp; (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    return __atomic_load_n(&g_http_shutting_down, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
 static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    if (__atomic_load_n(&g_http_shutting_down, __ATOMIC_ACQUIRE)) return 0;
     MemBuf *m = (MemBuf *)userdata;
     if (size == 0 || nmemb == 0) return 0;
     if (size > m->max_bytes / nmemb) {
@@ -154,7 +163,7 @@ static void pool_release(CURL *c, int reusable) {
 
 int http_global_init(const char *ca_bundle_path) {
     pthread_mutex_lock(&g_pool_lock);
-    g_http_shutting_down = 0;
+    __atomic_store_n(&g_http_shutting_down, 0, __ATOMIC_RELEASE);
     if (ca_bundle_path && ca_bundle_path[0] && access(ca_bundle_path, R_OK) == 0) {
         snprintf(g_ca_path, sizeof(g_ca_path), "%s", ca_bundle_path);
     } else if (!g_ca_path[0] && access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
@@ -205,9 +214,15 @@ int http_global_init(const char *ca_bundle_path) {
     return 1;
 }
 
+void http_begin_shutdown(void) {
+    pthread_mutex_lock(&g_pool_lock);
+    __atomic_store_n(&g_http_shutting_down, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_pool_lock);
+}
+
 void http_global_cleanup(void) {
     pthread_mutex_lock(&g_pool_lock);
-    g_http_shutting_down = 1;
+    __atomic_store_n(&g_http_shutting_down, 1, __ATOMIC_RELEASE);
     g_ca_path[0] = '\0';
     for (int i = 0; i < g_pool_count; i++) {
         if (g_pool[i] && p_easy_cleanup) p_easy_cleanup(g_pool[i]);
@@ -278,6 +293,8 @@ static int http_perform(const char *url, const char *json_body, int is_post,
     p_easy_setopt(c, CURLOPT_PROTOCOLS_VAL, (long)(CURLPROTO_HTTP_VAL | CURLPROTO_HTTPS_VAL));
     p_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_VAL, (long)(CURLPROTO_HTTP_VAL | CURLPROTO_HTTPS_VAL));
     p_easy_setopt(c, CURLOPT_NOSIGNAL_VAL, 1L);
+    p_easy_setopt(c, CURLOPT_NOPROGRESS_VAL, 0L);
+    p_easy_setopt(c, CURLOPT_PROGRESSFUNCTION_VAL, (curl_progress_cb)abort_on_shutdown_cb);
     p_easy_setopt(c, CURLOPT_FORBID_REUSE_VAL, 0L);
     p_easy_setopt(c, CURLOPT_FRESH_CONNECT_VAL, 0L);
     p_easy_setopt(c, CURLOPT_TCP_KEEPALIVE_VAL, 1L);

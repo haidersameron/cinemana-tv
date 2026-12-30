@@ -82,6 +82,7 @@ void ui_fx_draw_focus_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
                            SDL_Color accent, float sx, float sy);
 void ui_fx_draw_top_sheen(SDL_Renderer *ren, SDL_Rect r, Uint8 top_alpha);
 void ui_fx_draw_melt_ramp(SDL_Renderer *ren, SDL_Rect r, SDL_Color panel_col, int left_to_right);
+void ui_fx_draw_vscrim(SDL_Renderer *ren, SDL_Rect r, SDL_Color col, int top_to_bottom);
 void ui_fx_shutdown(void);
 
 /* ============================================================================

@@ -18,6 +18,9 @@
 #include "../third_party/cJSON.h"
 
 #include <SDL2/SDL.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -26,17 +29,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #ifndef CINEMANA_VERSION
-#define CINEMANA_VERSION "1.1.0"
+#define CINEMANA_VERSION "1.1.1"
 #endif
 
 #define APP_ID_STR "com.cinemana.c"
 #define POSTER_W 240
 #define POSTER_H 360
-#define POSTER_CACHE_MAX 72
+#define POSTER_CACHE_MAX 192
+#define POSTER_WORKERS 6
 #define SUMMARY_CACHE_MAX 32
 
 /* LG webOS remote scancodes / keycodes */
@@ -55,11 +60,16 @@ typedef struct {
     int tex_w;
     int tex_h;
     int state; /* 0=empty, 1=queued, 2=fetching, 3=pixels_ready, 4=uploaded, -1=failed */
+    int priority; /* 3=focused/hero, 2=visible, 1=prefetch */
+    uint64_t req_seq;
+    int64_t uploaded_ms;
     SDL_Texture *tex;
     SDL_Texture *frost_tex;
     uint32_t accent_rgb;
     uint64_t last_used;
     uint64_t last_frame;
+    int64_t failed_ms;
+    int fail_count;
 } PosterSlot;
 
 typedef struct {
@@ -131,12 +141,20 @@ static CatalogList g_search_list;
 static SeriesDetailState g_series_detail;
 static CatalogList g_col_videos;
 
-/* Bounded LRU Poster Cache (max 72 textures ~ 24.5MB VRAM incl. 96x54 frost, fixed 4-thread pool) */
+/* Bounded LRU Poster Cache (max 192 slots, anti-thrash eviction, 6 workers, disk cache) */
 static PosterSlot g_posters[POSTER_CACHE_MAX];
 static uint64_t g_poster_clock = 0;
+static uint64_t g_poster_req_seq = 0;
 static uint64_t g_poster_frame_id = 0;
 static int g_poster_workers_running = 1;
 static pthread_cond_t g_poster_cond = PTHREAD_COND_INITIALIZER;
+static char g_poster_cache_dir[512] = "";
+
+/* CPU Decode Semaphore (DEC_SLOTS = 2 so 6 workers never starve ARMv7 UI thread) */
+#define POSTER_DEC_SLOTS 2
+static pthread_mutex_t g_dec_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_dec_cond = PTHREAD_COND_INITIALIZER;
+static int g_dec_active = 0;
 
 /* Bounded LRU Summary Ring Cache (32 synopses for Unfold Home unit cards) */
 static SummarySlot g_summaries[SUMMARY_CACHE_MAX];
@@ -147,6 +165,7 @@ static char g_active_host[128] = "https://cinemana.shabakaty.cc/api/android/";
 static StreamFetchResult g_stream_res;
 static SubFetchResult g_sub_res;
 static unsigned g_play_req_seq = 0;
+static unsigned g_stream_req_seq = 0;
 static unsigned g_sub_switch_seq = 0;
 static int g_stream_fetching = 0;
 static int g_sub_fetching = 0;
@@ -295,8 +314,307 @@ static int json_int(const cJSON *obj, const char *key, int def_val) {
 }
 
 /* ============================================================================
- * Bounded URL-Keyed Poster Cache (LRU + Active Off-Screen Eviction, 4 Workers)
+ * Persistent Poster Disk Cache + libturbojpeg NEON DCT Decode + Anti-Thrash LRU
  * ============================================================================ */
+static uint64_t fnv1a_64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int ensure_writable_dir(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    struct stat st;
+    if (stat(dir, &st) != 0) {
+        if (mkdir(dir, 0755) != 0 && errno != EEXIST) return 0;
+    } else if (!S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+    return (access(dir, W_OK | X_OK) == 0);
+}
+
+typedef struct {
+    char name[64];
+    time_t mtime;
+} DiskImgEntry;
+
+static int cmp_disk_img_mtime(const void *a, const void *b) {
+    const DiskImgEntry *ea = (const DiskImgEntry *)a;
+    const DiskImgEntry *eb = (const DiskImgEntry *)b;
+    if (ea->mtime < eb->mtime) return -1;
+    if (ea->mtime > eb->mtime) return 1;
+    return 0;
+}
+
+static void poster_disk_prune_dir(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    int cap = 768, cnt = 0;
+    DiskImgEntry *list = (DiskImgEntry *)malloc((size_t)cap * sizeof(DiskImgEntry));
+    if (!list) {
+        closedir(dp);
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 5 || nl >= sizeof(list[0].name) || strcmp(de->d_name + nl - 4, ".img") != 0) continue;
+        char full[640];
+        snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (cnt >= cap) {
+            int ncap = cap * 2;
+            DiskImgEntry *nlst = (DiskImgEntry *)realloc(list, (size_t)ncap * sizeof(DiskImgEntry));
+            if (!nlst) break;
+            list = nlst;
+            cap = ncap;
+        }
+        snprintf(list[cnt].name, sizeof(list[cnt].name), "%s", de->d_name);
+        list[cnt].mtime = st.st_mtime;
+        cnt++;
+    }
+    closedir(dp);
+
+    if (cnt > 600) {
+        qsort(list, (size_t)cnt, sizeof(DiskImgEntry), cmp_disk_img_mtime);
+        int to_del = cnt - 450;
+        for (int i = 0; i < to_del; i++) {
+            char full[640];
+            snprintf(full, sizeof(full), "%s/%s", dir, list[i].name);
+            unlink(full);
+        }
+    }
+    free(list);
+}
+
+static void *poster_disk_prune_thread(void *arg) {
+    char *dir = (char *)arg;
+    if (dir) {
+        poster_disk_prune_dir(dir);
+        free(dir);
+    }
+    return NULL;
+}
+
+static void poster_disk_cache_init(void) {
+    char cand[4][512];
+    int nc = 0;
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0]) {
+        snprintf(cand[nc++], sizeof(cand[0]), "%s/cinemana-posters", xdg);
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(cand[nc++], sizeof(cand[0]), "%s/.cinemana-posters", home);
+    }
+    snprintf(cand[nc++], sizeof(cand[0]), "/media/developer/cinemana-posters");
+    snprintf(cand[nc++], sizeof(cand[0]), "/tmp/cinemana-posters");
+
+    for (int i = 0; i < nc; i++) {
+        if (ensure_writable_dir(cand[i])) {
+            snprintf(g_poster_cache_dir, sizeof(g_poster_cache_dir), "%.511s", cand[i]);
+            char *dir_copy = strdup(g_poster_cache_dir);
+            if (dir_copy) {
+                pthread_t ptid;
+                if (pthread_create(&ptid, NULL, poster_disk_prune_thread, dir_copy) == 0) {
+                    pthread_detach(ptid);
+                } else {
+                    free(dir_copy);
+                }
+            }
+            return;
+        }
+    }
+    g_poster_cache_dir[0] = '\0';
+}
+
+static void poster_disk_path_for_url(const char *url, char *out, size_t cap) {
+    if (!g_poster_cache_dir[0] || !url || !url[0]) {
+        if (out && cap > 0) out[0] = '\0';
+        return;
+    }
+    uint64_t h = fnv1a_64(url);
+    snprintf(out, cap, "%s/%016llx.img", g_poster_cache_dir, (unsigned long long)h);
+}
+
+static int poster_disk_read(const char *url, unsigned char **out_buf, size_t *out_sz) {
+    *out_buf = NULL;
+    *out_sz = 0;
+    char path[640];
+    poster_disk_path_for_url(url, path, sizeof(path));
+    if (!path[0]) return 0;
+
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (st.st_size < 64 || st.st_size > 3 * 1024 * 1024) return 0;
+    time_t now_t = time(NULL);
+    if (now_t > st.st_mtime && (now_t - st.st_mtime) > (14 * 86400)) return 0;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t sz = (size_t)st.st_size;
+    unsigned char *buf = (unsigned char *)malloc(sz);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
+    size_t rd = fread(buf, 1, sz, f);
+    fclose(f);
+    if (rd != sz) {
+        free(buf);
+        return 0;
+    }
+    *out_buf = buf;
+    *out_sz = sz;
+    return 1;
+}
+
+static void poster_disk_write(const char *url, const unsigned char *data, size_t sz) {
+    if (!data || sz < 64 || sz > 512 * 1024 || !g_poster_cache_dir[0]) return;
+    char path[640], tmp[704];
+    poster_disk_path_for_url(url, path, sizeof(path));
+    if (!path[0]) return;
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%lu", path, (unsigned long)pthread_self());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    size_t wr = fwrite(data, 1, sz, f);
+    int ok = (wr == sz && fflush(f) == 0);
+    fclose(f);
+    if (ok) {
+        if (rename(tmp, path) != 0) unlink(tmp);
+    } else {
+        unlink(tmp);
+    }
+}
+
+/* Optional dlopen(libturbojpeg.so.0) NEON DCT-scaled JPEG decoder */
+typedef void *(*TjInitDecompFn)(void);
+typedef int (*TjDecompHdr3Fn)(void *, const unsigned char *, unsigned long, int *, int *, int *, int *);
+typedef int (*TjDecomp2Fn)(void *, const unsigned char *, unsigned long, unsigned char *, int, int, int, int, int);
+typedef int (*TjDestroyFn)(void *);
+
+static pthread_once_t g_tj_once = PTHREAD_ONCE_INIT;
+static void *g_tj_lib = NULL;
+static TjInitDecompFn p_tjInitDecompress = NULL;
+static TjDecompHdr3Fn p_tjDecompressHeader3 = NULL;
+static TjDecomp2Fn p_tjDecompress2 = NULL;
+static TjDestroyFn p_tjDestroy = NULL;
+static int g_tj_ready = 0;
+
+static void tj_load_once(void) {
+    g_tj_lib = dlopen("libturbojpeg.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!g_tj_lib) g_tj_lib = dlopen("libturbojpeg.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_tj_lib) return;
+    void *s0 = dlsym(g_tj_lib, "tjInitDecompress");
+    void *s1 = dlsym(g_tj_lib, "tjDecompressHeader3");
+    void *s2 = dlsym(g_tj_lib, "tjDecompress2");
+    void *s3 = dlsym(g_tj_lib, "tjDestroy");
+    memcpy(&p_tjInitDecompress, &s0, sizeof(p_tjInitDecompress));
+    memcpy(&p_tjDecompressHeader3, &s1, sizeof(p_tjDecompressHeader3));
+    memcpy(&p_tjDecompress2, &s2, sizeof(p_tjDecompress2));
+    memcpy(&p_tjDestroy, &s3, sizeof(p_tjDestroy));
+    if (p_tjInitDecompress && p_tjDecompressHeader3 && p_tjDecompress2 && p_tjDestroy) {
+        g_tj_ready = 1;
+    }
+}
+
+static void dec_sem_acquire(void) {
+    pthread_mutex_lock(&g_dec_lock);
+    while (g_dec_active >= POSTER_DEC_SLOTS) {
+        pthread_cond_wait(&g_dec_cond, &g_dec_lock);
+    }
+    g_dec_active++;
+    pthread_mutex_unlock(&g_dec_lock);
+}
+
+static void dec_sem_release(void) {
+    pthread_mutex_lock(&g_dec_lock);
+    if (g_dec_active > 0) g_dec_active--;
+    pthread_cond_signal(&g_dec_cond);
+    pthread_mutex_unlock(&g_dec_lock);
+}
+
+static unsigned char *poster_decode_rgba(const unsigned char *data, size_t sz,
+                                         int *out_w, int *out_h, int *out_is_stbi) {
+    *out_w = 0;
+    *out_h = 0;
+    *out_is_stbi = 0;
+    if (!data || sz < 16) return NULL;
+
+    pthread_once(&g_tj_once, tj_load_once);
+    if (g_tj_ready && data[0] == 0xFF && data[1] == 0xD8) {
+        void *tjh = p_tjInitDecompress();
+        if (tjh) {
+            int jw = 0, jh = 0, subsamp = 0, cs = 0;
+            if (p_tjDecompressHeader3(tjh, data, (unsigned long)sz, &jw, &jh, &subsamp, &cs) == 0 &&
+                jw > 0 && jh > 0 && jw <= 4096 && jh <= 4096 &&
+                (uint64_t)jw * (uint64_t)jh <= 16000000ULL) {
+                int div = 1;
+                static const int divs[4] = { 8, 4, 2, 1 };
+                for (int di = 0; di < 4; di++) {
+                    int d = divs[di];
+                    int sw_try = (jw + d - 1) / d;
+                    int sh_try = (jh + d - 1) / d;
+                    if (sw_try >= POSTER_W && sh_try >= POSTER_H) {
+                        div = d;
+                        break;
+                    }
+                }
+                int dw = (jw + div - 1) / div;
+                int dh = (jh + div - 1) / div;
+                unsigned char *buf = (unsigned char *)malloc((size_t)dw * (size_t)dh * 4);
+                if (buf) {
+                    /* TJPF_RGBA = 7, TJFLAG_FASTDCT = 2048 */
+                    if (p_tjDecompress2(tjh, data, (unsigned long)sz, buf, dw, dw * 4, dh, 7, 2048) == 0) {
+                        p_tjDestroy(tjh);
+                        *out_w = dw;
+                        *out_h = dh;
+                        *out_is_stbi = 0;
+                        return buf;
+                    }
+                    free(buf);
+                }
+            }
+            p_tjDestroy(tjh);
+        }
+    }
+
+    int iw = 0, ih = 0, ic = 0;
+    if (!stbi_info_from_memory(data, (int)sz, &iw, &ih, &ic) ||
+        iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 ||
+        (uint64_t)iw * (uint64_t)ih > 16000000ULL) {
+        return NULL;
+    }
+    int sw = 0, sh = 0, ch = 0;
+    unsigned char *decoded = stbi_load_from_memory(data, (int)sz, &sw, &sh, &ch, 4);
+    if (!decoded || sw <= 0 || sh <= 0) {
+        if (decoded) stbi_image_free(decoded);
+        return NULL;
+    }
+    *out_w = sw;
+    *out_h = sh;
+    *out_is_stbi = 1;
+    return decoded;
+}
+
+static Uint8 poster_fade_alpha(int64_t uploaded_ms, int64_t now_ms) {
+    if (uploaded_ms <= 0 || now_ms <= 0) return 255;
+    int64_t dt = now_ms - uploaded_ms;
+    if (dt >= 180) return 255;
+    if (dt <= 0) return 12;
+    float t = (float)dt / 180.0f;
+    float inv = 1.0f - t;
+    float eased = 1.0f - inv * inv * inv;
+    int a = (int)roundf(12.0f + 243.0f * eased);
+    if (a < 1) a = 1;
+    if (a > 255) a = 255;
+    return (Uint8)a;
+}
+
 static void poster_slot_destroy_gpu_locked(PosterSlot *ps) {
     if (ps->tex) {
         SDL_DestroyTexture(ps->tex);
@@ -310,13 +628,19 @@ static void poster_slot_destroy_gpu_locked(PosterSlot *ps) {
 }
 
 static void poster_cache_get_or_queue_ex_locked(const char *url,
+                                                int priority,
+                                                int64_t now_ms,
                                                 SDL_Texture **out_tex,
                                                 SDL_Texture **out_frost,
-                                                uint32_t *out_accent) {
+                                                uint32_t *out_accent,
+                                                Uint8 *out_alpha) {
     if (out_tex) *out_tex = NULL;
     if (out_frost) *out_frost = NULL;
     if (out_accent) *out_accent = 0;
+    if (out_alpha) *out_alpha = 255;
     if (!url || !url[0]) return;
+    if (priority < 1) priority = 1;
+    if (priority > 3) priority = 3;
 
     g_poster_clock++;
     int empty = -1;
@@ -327,13 +651,28 @@ static void poster_cache_get_or_queue_ex_locked(const char *url,
         if (g_posters[i].state != 0 && strcmp(g_posters[i].url, url) == 0) {
             g_posters[i].last_used = g_poster_clock;
             g_posters[i].last_frame = g_poster_frame_id;
+            if (priority > g_posters[i].priority) g_posters[i].priority = priority;
+            if (g_posters[i].state == -1 && g_posters[i].fail_count < 3) {
+                int64_t wait_ms = (g_posters[i].fail_count <= 1) ? 3000 : 8000;
+                if (now_ms - g_posters[i].failed_ms >= wait_ms) {
+                    g_posters[i].state = 1;
+                    g_posters[i].priority = priority;
+                    g_posters[i].req_seq = ++g_poster_req_seq;
+                    pthread_cond_signal(&g_poster_cond);
+                }
+            }
             if (out_tex) *out_tex = g_posters[i].tex;
             if (out_frost) *out_frost = g_posters[i].frost_tex;
             if (out_accent) *out_accent = g_posters[i].accent_rgb;
+            if (out_alpha && g_posters[i].tex) {
+                *out_alpha = poster_fade_alpha(g_posters[i].uploaded_ms, now_ms);
+            }
             return;
         }
         if (g_posters[i].state == 0 && empty < 0) empty = i;
+        /* Anti-thrash: NEVER evict any slot drawn in the current or last 4 frames */
         if ((g_posters[i].state == 4 || g_posters[i].state == -1) &&
+            g_posters[i].last_frame + 4 < g_poster_frame_id &&
             g_posters[i].last_used < lru_t) {
             lru_t = g_posters[i].last_used;
             lru = i;
@@ -341,28 +680,31 @@ static void poster_cache_get_or_queue_ex_locked(const char *url,
     }
 
     int slot = (empty >= 0) ? empty : lru;
-    if (slot < 0) return;
+    if (slot < 0) return; /* All slots visible/in-flight: never destroy visible GPU textures */
     poster_slot_destroy_gpu_locked(&g_posters[slot]);
     free(g_posters[slot].rgba_ready);
     free(g_posters[slot].frost_ready);
     memset(&g_posters[slot], 0, sizeof(g_posters[slot]));
     snprintf(g_posters[slot].url, sizeof(g_posters[slot].url), "%s", url);
     g_posters[slot].state = 1; /* queued */
+    g_posters[slot].priority = priority;
+    g_posters[slot].req_seq = ++g_poster_req_seq;
     g_posters[slot].last_used = g_poster_clock;
     g_posters[slot].last_frame = g_poster_frame_id;
     pthread_cond_signal(&g_poster_cond);
 }
 
-/* Actively free off-screen textures once we exceed 48 live GPU textures so RAM/VRAM stays flat */
+/* Anti-thrash off-screen eviction: only evict when >140 live textures down to 128, unused >=180 frames */
 static void poster_cache_evict_stale_locked(void) {
-    if (g_tex_count <= 48) return;
-    for (int i = 0; i < POSTER_CACHE_MAX && g_tex_count > 44; i++) {
+    if (g_tex_count <= 140) return;
+    for (int i = 0; i < POSTER_CACHE_MAX && g_tex_count > 128; i++) {
         if (g_posters[i].state == 4 && g_posters[i].tex &&
-            g_poster_frame_id > g_posters[i].last_frame + 90) {
+            g_poster_frame_id > g_posters[i].last_frame + 180) {
             poster_slot_destroy_gpu_locked(&g_posters[i]);
             g_posters[i].state = 0;
             g_posters[i].url[0] = '\0';
             g_posters[i].accent_rgb = 0;
+            g_posters[i].uploaded_ms = 0;
         }
     }
     g_tex_mb = (double)g_tex_count * ((POSTER_W * POSTER_H + UI_FROST_W * UI_FROST_H) * 4.0) / (1024.0 * 1024.0);
@@ -371,54 +713,78 @@ static void poster_cache_evict_stale_locked(void) {
 static void poster_cache_upload_step(SDL_Renderer *ren) {
     int uploaded = 0;
     pthread_mutex_lock(&g_data_lock);
-    for (int i = 0; i < POSTER_CACHE_MAX && uploaded < 2; i++) {
-        if (g_posters[i].state == 3 && g_posters[i].rgba_ready) {
-            unsigned char *px = g_posters[i].rgba_ready;
-            unsigned char *fpx = g_posters[i].frost_ready;
-            int pw = g_posters[i].tex_w;
-            int ph = g_posters[i].tex_h;
-            g_posters[i].rgba_ready = NULL;
-            g_posters[i].frost_ready = NULL;
-            g_posters[i].state = 4;
-            pthread_mutex_unlock(&g_data_lock);
-
-            SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
-                                                 SDL_TEXTUREACCESS_STATIC, pw, ph);
-            if (tex) {
-                SDL_UpdateTexture(tex, NULL, px, pw * 4);
-                if (g_first_poster_ms == 0) {
-                    g_first_poster_ms = (long)(now_mono_ms() - g_t0_launch_ms);
+    while (uploaded < 6) {
+        int best = -1;
+        int best_prio = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (int i = 0; i < POSTER_CACHE_MAX; i++) {
+            if (g_posters[i].state == 3 && g_posters[i].rgba_ready) {
+                int p = g_posters[i].priority;
+                if (p > best_prio || (p == best_prio && g_posters[i].req_seq < best_seq)) {
+                    best = i;
+                    best_prio = p;
+                    best_seq = g_posters[i].req_seq;
                 }
             }
-            free(px);
-
-            SDL_Texture *ftex = NULL;
-            if (fpx) {
-                ftex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
-                                         SDL_TEXTUREACCESS_STATIC, UI_FROST_W, UI_FROST_H);
-                if (ftex) {
-                    SDL_UpdateTexture(ftex, NULL, fpx, UI_FROST_W * 4);
-                    SDL_SetTextureBlendMode(ftex, SDL_BLENDMODE_BLEND);
-                }
-                free(fpx);
-            }
-
-            pthread_mutex_lock(&g_data_lock);
-            if (g_posters[i].state == 4 && tex) {
-                g_posters[i].tex = tex;
-                g_posters[i].frost_tex = ftex;
-                g_tex_count++;
-                g_tex_mb = (double)g_tex_count * ((POSTER_W * POSTER_H + UI_FROST_W * UI_FROST_H) * 4.0) / (1024.0 * 1024.0);
-            } else {
-                if (tex) SDL_DestroyTexture(tex);
-                if (ftex) SDL_DestroyTexture(ftex);
-                if (g_posters[i].state == 4) g_posters[i].state = -1;
-            }
-            uploaded++;
         }
+        if (best < 0) break;
+
+        unsigned char *px = g_posters[best].rgba_ready;
+        unsigned char *fpx = g_posters[best].frost_ready;
+        int pw = g_posters[best].tex_w;
+        int ph = g_posters[best].tex_h;
+        g_posters[best].rgba_ready = NULL;
+        g_posters[best].frost_ready = NULL;
+        g_posters[best].state = 4;
+        pthread_mutex_unlock(&g_data_lock);
+
+        SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
+                                             SDL_TEXTUREACCESS_STATIC, pw, ph);
+        if (tex) {
+            SDL_UpdateTexture(tex, NULL, px, pw * 4);
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            if (g_first_poster_ms == 0) {
+                g_first_poster_ms = (long)(now_mono_ms() - g_t0_launch_ms);
+            }
+        }
+        free(px);
+
+        SDL_Texture *ftex = NULL;
+        if (fpx) {
+            ftex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
+                                     SDL_TEXTUREACCESS_STATIC, UI_FROST_W, UI_FROST_H);
+            if (ftex) {
+                SDL_UpdateTexture(ftex, NULL, fpx, UI_FROST_W * 4);
+                SDL_SetTextureBlendMode(ftex, SDL_BLENDMODE_BLEND);
+            }
+            free(fpx);
+        }
+
+        int64_t up_ms = now_mono_ms();
+        pthread_mutex_lock(&g_data_lock);
+        if (g_posters[best].state == 4 && tex) {
+            g_posters[best].tex = tex;
+            g_posters[best].frost_tex = ftex;
+            g_posters[best].uploaded_ms = up_ms;
+            g_tex_count++;
+            g_tex_mb = (double)g_tex_count * ((POSTER_W * POSTER_H + UI_FROST_W * UI_FROST_H) * 4.0) / (1024.0 * 1024.0);
+        } else {
+            if (tex) SDL_DestroyTexture(tex);
+            if (ftex) SDL_DestroyTexture(ftex);
+            if (g_posters[best].state == 4) g_posters[best].state = -1;
+        }
+        uploaded++;
     }
     poster_cache_evict_stale_locked();
     pthread_mutex_unlock(&g_data_lock);
+}
+
+static void poster_slot_mark_failed_locked(PosterSlot *ps) {
+    if (ps->state == 2) {
+        ps->state = -1;
+        ps->failed_ms = now_mono_ms();
+        ps->fail_count++;
+    }
 }
 
 static void *poster_worker_loop(void *arg) {
@@ -431,12 +797,30 @@ static void *poster_worker_loop(void *arg) {
             pthread_mutex_unlock(&g_data_lock);
             break;
         }
+
+        /* Drop stale queued prefetch slots and pick highest-priority work item */
+        int best_prio = -1;
+        uint64_t best_seq = 0;
         for (int i = 0; i < POSTER_CACHE_MAX; i++) {
-            if (g_posters[i].state == 1 && g_posters[i].url[0]) {
+            if (g_posters[i].state != 1 || !g_posters[i].url[0]) continue;
+            if (g_posters[i].priority <= 1 && g_poster_frame_id > g_posters[i].last_frame + 30) {
+                g_posters[i].state = 0;
+                g_posters[i].url[0] = '\0';
+                continue;
+            }
+            int p = g_posters[i].priority;
+            int take = 0;
+            if (slot < 0 || p > best_prio) {
+                take = 1;
+            } else if (p == best_prio) {
+                /* Oldest req_seq for visible/hero (>=2) for smooth RTL fill; newest for prefetch (1) */
+                if (p >= 2) take = (g_posters[i].req_seq < best_seq);
+                else take = (g_posters[i].req_seq > best_seq);
+            }
+            if (take) {
                 slot = i;
-                g_posters[i].state = 2; /* fetching */
-                snprintf(url, sizeof(url), "%s", g_posters[i].url);
-                break;
+                best_prio = p;
+                best_seq = g_posters[i].req_seq;
             }
         }
         if (slot < 0) {
@@ -444,44 +828,74 @@ static void *poster_worker_loop(void *arg) {
             pthread_mutex_unlock(&g_data_lock);
             continue;
         }
+        g_posters[slot].state = 2; /* fetching */
+        snprintf(url, sizeof(url), "%s", g_posters[slot].url);
         pthread_mutex_unlock(&g_data_lock);
 
+        unsigned char *img_bytes = NULL;
+        size_t img_size = 0;
+        int from_disk = poster_disk_read(url, &img_bytes, &img_size);
         HttpResponse res;
-        if (!http_get(url, 8000, 3 * 1024 * 1024, &res)) {
-            http_response_free(&res);
-            pthread_mutex_lock(&g_data_lock);
-            if (g_posters[slot].state == 2) g_posters[slot].state = -1;
-            pthread_mutex_unlock(&g_data_lock);
-            continue;
+        memset(&res, 0, sizeof(res));
+        if (!from_disk) {
+            if (!http_get(url, 8000, 3 * 1024 * 1024, &res)) {
+                http_response_free(&res);
+                pthread_mutex_lock(&g_data_lock);
+                poster_slot_mark_failed_locked(&g_posters[slot]);
+                pthread_mutex_unlock(&g_data_lock);
+                continue;
+            }
+            poster_disk_write(url, res.data, res.size);
+            img_bytes = res.data;
+            img_size = res.size;
         }
 
-        int iw = 0, ih = 0, ic = 0;
-        if (!stbi_info_from_memory(res.data, (int)res.size, &iw, &ih, &ic) ||
-            iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 ||
-            (uint64_t)iw * (uint64_t)ih > 16000000ULL) {
-            http_response_free(&res);
-            pthread_mutex_lock(&g_data_lock);
-            if (g_posters[slot].state == 2) g_posters[slot].state = -1;
-            pthread_mutex_unlock(&g_data_lock);
-            continue;
+        int still_running = 0;
+        pthread_mutex_lock(&g_data_lock);
+        still_running = g_poster_workers_running;
+        pthread_mutex_unlock(&g_data_lock);
+        if (!still_running) {
+            if (from_disk) free(img_bytes);
+            else http_response_free(&res);
+            break;
         }
 
-        int sw = 0, sh = 0, ch = 0;
-        unsigned char *decoded = stbi_load_from_memory(res.data, (int)res.size, &sw, &sh, &ch, 4);
-        http_response_free(&res);
+        /* Guard CPU decode/scale/blur with DEC_SLOTS = 2 semaphore */
+        dec_sem_acquire();
+        int sw = 0, sh = 0, is_stbi = 0;
+        unsigned char *decoded = poster_decode_rgba(img_bytes, img_size, &sw, &sh, &is_stbi);
+        if (from_disk) free(img_bytes);
+        else http_response_free(&res);
+
         if (!decoded || sw <= 0 || sh <= 0) {
-            if (decoded) stbi_image_free(decoded);
+            if (decoded) {
+                if (is_stbi) stbi_image_free(decoded);
+                else free(decoded);
+            }
+            dec_sem_release();
+            if (from_disk) {
+                char bad_path[640];
+                poster_disk_path_for_url(url, bad_path, sizeof(bad_path));
+                if (bad_path[0]) unlink(bad_path);
+            }
             pthread_mutex_lock(&g_data_lock);
-            if (g_posters[slot].state == 2) g_posters[slot].state = -1;
+            poster_slot_mark_failed_locked(&g_posters[slot]);
             pthread_mutex_unlock(&g_data_lock);
             continue;
         }
 
-        /* Extract dominant HSL accent color and 96x54 CPU box-blur frost off main thread */
-        uint32_t accent = ui_palette_from_rgba(decoded, sw, sh);
-        unsigned char *frost = ui_fx_make_frost_rgba(decoded, sw, sh);
+        /* Downscale FIRST -> free full decode immediately -> palette & 96x54 frost on thumb */
         unsigned char *thumb = downscale_rgba(decoded, sw, sh, POSTER_W, POSTER_H);
-        stbi_image_free(decoded);
+        if (is_stbi) stbi_image_free(decoded);
+        else free(decoded);
+
+        uint32_t accent = 0;
+        unsigned char *frost = NULL;
+        if (thumb) {
+            accent = ui_palette_from_rgba(thumb, POSTER_W, POSTER_H);
+            frost = ui_fx_make_frost_rgba(thumb, POSTER_W, POSTER_H);
+        }
+        dec_sem_release();
 
         pthread_mutex_lock(&g_data_lock);
         if (thumb && g_posters[slot].state == 2 && g_poster_workers_running) {
@@ -494,7 +908,7 @@ static void *poster_worker_loop(void *arg) {
         } else {
             free(thumb);
             free(frost);
-            if (g_posters[slot].state == 2) g_posters[slot].state = -1;
+            poster_slot_mark_failed_locked(&g_posters[slot]);
         }
         pthread_mutex_unlock(&g_data_lock);
     }
@@ -1253,6 +1667,23 @@ static void json_copy_str_or_num(const cJSON *obj, const char *key, char *out, s
     }
 }
 
+static int is_numeric_only_str(const char *s) {
+    if (!s || !s[0]) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return 0;
+    int digits = 0;
+    while (*p) {
+        if (*p >= '0' && *p <= '9') {
+            digits++;
+        } else if (*p != ' ' && *p != '\t') {
+            return 0;
+        }
+        p++;
+    }
+    return digits > 0;
+}
+
 static void parse_staff_group(const cJSON *arr, const char *role_label,
                               char *joined_out, size_t joined_cap, int max_joined,
                               StaffMember *staff, int *staff_count, int max_staff) {
@@ -1292,7 +1723,8 @@ static void parse_staff_group(const cJSON *arr, const char *role_label,
             snprintf(sm->id, sizeof(sm->id), "%s", sid);
             snprintf(sm->name, sizeof(sm->name), "%s", nm);
             const char *role = json_str(el, "role");
-            snprintf(sm->role, sizeof(sm->role), "%s", (role && role[0]) ? role : role_label);
+            int valid_role = (role && role[0] && !is_numeric_only_str(role));
+            snprintf(sm->role, sizeof(sm->role), "%s", valid_role ? role : role_label);
             const char *thumb = json_str(el, "staff_img_medium_thumb");
             if (!thumb) thumb = json_str(el, "staff_img_thumb");
             if (!thumb) thumb = json_str(el, "staff_img");
@@ -1362,6 +1794,14 @@ static void *series_episodes_thread(void *arg) {
             if (!age_rating[0]) json_copy_str_or_num(info, "seriesRating", age_rating, sizeof(age_rating));
             if (!age_rating[0]) json_copy_str_or_num(info, "rate", age_rating, sizeof(age_rating));
             if (!age_rating[0]) json_copy_str_or_num(info, "m_age", age_rating, sizeof(age_rating));
+            if (is_numeric_only_str(age_rating)) {
+                int age_num = atoi(age_rating);
+                if (age_num >= 10) {
+                    snprintf(age_rating, sizeof(age_rating), "+%d", age_num);
+                } else {
+                    age_rating[0] = '\0';
+                }
+            }
 
             const char *sr = json_str(info, "stars");
             if (sr) snprintf(better_stars, sizeof(better_stars), "%.3s", sr);
@@ -1857,7 +2297,7 @@ static void *stream_loader_thread(void *arg) {
 
 publish:
     pthread_mutex_lock(&g_data_lock);
-    if (seq == g_play_req_seq) {
+    if (seq == g_stream_req_seq) {
         g_stream_res = out;
         g_stream_fetching = 0;
     }
@@ -2299,7 +2739,8 @@ static void viewbuf_free(ViewBuf *vb) {
 }
 
 /* Helper to copy a CatalogList into a growable ViewBuf and lazily queue posters ONLY for visible range [vis_lo..vis_hi] */
-static int fill_viewbuf_locked(ViewBuf *vb, const CatalogList *src, int vis_lo, int vis_hi, int is_cw) {
+static int fill_viewbuf_locked(ViewBuf *vb, const CatalogList *src, int vis_lo, int vis_hi,
+                               int is_cw, int focus_idx, int row_prio, int64_t now_ms) {
     int n = src->count;
     if (n <= 0) return 0;
     if (!viewbuf_ensure(vb, n)) return 0;
@@ -2313,8 +2754,11 @@ static int fill_viewbuf_locked(ViewBuf *vb, const CatalogList *src, int vis_lo, 
         SDL_Texture *tex = NULL;
         SDL_Texture *frost_tex = NULL;
         uint32_t accent = 0;
+        Uint8 tex_alpha = 255;
         if (i >= vis_lo && i <= vis_hi) {
-            poster_cache_get_or_queue_ex_locked(vb->items[i].poster_url, &tex, &frost_tex, &accent);
+            int prio = (i == focus_idx) ? 3 : row_prio;
+            poster_cache_get_or_queue_ex_locked(vb->items[i].poster_url, prio, now_ms,
+                                                &tex, &frost_tex, &accent, &tex_alpha);
         }
         int dur_min = 0;
         summary_cache_lookup_locked(vb->items[i].id, NULL, &dur_min);
@@ -2330,6 +2774,7 @@ static int fill_viewbuf_locked(ViewBuf *vb, const CatalogList *src, int vis_lo, 
             .tex = tex,
             .frost_tex = frost_tex,
             .accent_rgb = accent,
+            .tex_alpha = tex_alpha,
             .story = NULL,
             .duration_min = dur_min
         };
@@ -2575,10 +3020,12 @@ int main(int argc, char *argv[]) {
         video_set_scale_mode(boot_vid_cfg.video_scale_mode);
     }
 
+    poster_disk_cache_init();
     trigger_home_load();
-    pthread_t poster_tids[4];
-    int poster_tid_ok[4] = { 0, 0, 0, 0 };
-    for (int pw = 0; pw < 4; pw++) {
+    pthread_t poster_tids[POSTER_WORKERS];
+    int poster_tid_ok[POSTER_WORKERS];
+    memset(poster_tid_ok, 0, sizeof(poster_tid_ok));
+    for (int pw = 0; pw < POSTER_WORKERS; pw++) {
         if (pthread_create(&poster_tids[pw], NULL, poster_worker_loop, NULL) == 0) {
             poster_tid_ok[pw] = 1;
         }
@@ -2672,6 +3119,7 @@ int main(int argc, char *argv[]) {
     char playing_id[32] = "";
     char playing_title[192] = "";
     char playing_poster[512] = "";
+    uint32_t playing_accent_rgb = 0;
     char playing_year[16] = "";
     int playing_kind = 1;
     int playing_is_series_ep = 0;
@@ -2698,7 +3146,7 @@ int main(int argc, char *argv[]) {
     int drawer_season_count = 0;
     int drawer_ep_count = 0;
     int drawer_cur_ep_idx = -1;
-    CatalogItem drawer_ep_items[PUI_MAX_DRAWER_EPISODES];
+    static CatalogItem drawer_ep_items[PUI_MAX_DRAWER_EPISODES];
     const char *drawer_ep_labels[PUI_MAX_DRAWER_EPISODES];
     int drawer_ep_nums[PUI_MAX_DRAWER_EPISODES];
     int drawer_ep_progress[PUI_MAX_DRAWER_EPISODES];
@@ -4086,6 +4534,8 @@ int main(int argc, char *argv[]) {
                 subs_clear(&g_subs);
                 pthread_mutex_lock(&g_data_lock);
                 g_play_req_seq++;
+                g_stream_req_seq++;
+                g_sub_switch_seq++;
                 g_stream_fetching = 0;
                 g_sub_fetching = 0;
                 g_active_has_intro_skipping = 0;
@@ -4094,6 +4544,7 @@ int main(int argc, char *argv[]) {
                 refresh_continue_watching_locked();
                 pthread_mutex_unlock(&g_data_lock);
                 playing_id[0] = '\0';
+                playing_accent_rgb = 0;
                 playing_is_series_ep = 0;
                 playing_series_id[0] = '\0';
                 playing_season_num = 0;
@@ -4371,8 +4822,8 @@ int main(int argc, char *argv[]) {
                 PlayReq *pr_retry = (PlayReq *)calloc(1, sizeof(PlayReq));
                 if (pr_retry) {
                     pthread_mutex_lock(&g_data_lock);
-                    g_play_req_seq++;
-                    pr_retry->seq = g_play_req_seq;
+                    g_stream_req_seq++;
+                    pr_retry->seq = g_stream_req_seq;
                     pr_retry->sub_seq = g_sub_switch_seq;
                     pr_retry->kind = playing_kind;
                     snprintf(pr_retry->id, sizeof(pr_retry->id), "%s", playing_id);
@@ -4606,6 +5057,7 @@ int main(int argc, char *argv[]) {
         if (pending_start_play && pending_play_item.id[0]) {
             pending_start_play = 0;
             player_timeline_dragging = 0;
+            playing_accent_rgb = 0;
             if (mode_player && playing_id[0]) {
                 save_active_progress_meta(playing_id, playing_title, playing_poster, playing_year, playing_kind);
                 video_stop();
@@ -4643,9 +5095,10 @@ int main(int argc, char *argv[]) {
                 playing_episode_num = 0;
             }
             g_play_req_seq++;
+            g_stream_req_seq++;
             g_sub_switch_seq++;
             if (pr_stream) {
-                pr_stream->seq = g_play_req_seq;
+                pr_stream->seq = g_stream_req_seq;
                 pr_stream->sub_seq = g_sub_switch_seq;
                 pr_stream->kind = playing_kind;
                 snprintf(pr_stream->id, sizeof(pr_stream->id), "%s", playing_id);
@@ -4833,8 +5286,8 @@ int main(int argc, char *argv[]) {
                 int cue_n = 0;
                 if (sb && sl > 0) {
                     cue_n = subs_load_bytes(&g_subs, sb, sl);
-                    free(sb);
                 }
+                free(sb);
                 if (is_sw) {
                     snprintf(toast_msg, sizeof(toast_msg),
                              cue_n > 0 ? "تم تفعيل الترجمة: %s" : "تعذر تحميل ملف الترجمة",
@@ -4924,8 +5377,8 @@ int main(int argc, char *argv[]) {
                     PlayReq *pr_rec = (PlayReq *)calloc(1, sizeof(PlayReq));
                     if (pr_rec) {
                         pthread_mutex_lock(&g_data_lock);
-                        g_play_req_seq++;
-                        pr_rec->seq = g_play_req_seq;
+                        g_stream_req_seq++;
+                        pr_rec->seq = g_stream_req_seq;
                         pr_rec->sub_seq = g_sub_switch_seq;
                         pr_rec->kind = playing_kind;
                         snprintf(pr_rec->id, sizeof(pr_rec->id), "%s", playing_id);
@@ -5126,13 +5579,17 @@ int main(int argc, char *argv[]) {
             ui.popup_scroll_y = pui_popup_scroll_y;
             ui.toast_msg = toast_msg;
             ui.show_toast = (toast_msg[0] != '\0' && now_ms < toast_until_ms);
+            if (playing_accent_rgb == 0 && playing_poster[0]) {
+                pthread_mutex_lock(&g_data_lock);
+                poster_cache_get_or_queue_ex_locked(playing_poster, 3, now_ms,
+                                                    NULL, NULL, &playing_accent_rgb, NULL);
+                pthread_mutex_unlock(&g_data_lock);
+            }
+            ui.accent_rgb = playing_accent_rgb;
             ui.now_ms = now_ms;
 
             pui_render(ren, te, &ui);
         } else {
-            /* Advance frame stamp so off-screen poster textures can be evicted cleanly */
-            g_poster_frame_id++;
-
             /* Animate 3-capsule floating glass top bar */
             ui_tween_tick(&tb_pill_x, dt);
             ui_tween_to(&tb_set_k,
@@ -5173,6 +5630,8 @@ int main(int argc, char *argv[]) {
             memset(home_row_views_w, 0, sizeof(home_row_views_w));
 
             pthread_mutex_lock(&g_data_lock);
+            /* Advance frame stamp under g_data_lock to avoid 64-bit torn reads on 32-bit ARMv7 */
+            g_poster_frame_id++;
             cw_saved_cnt = g_cw.count;
             tex_cnt_snap = g_tex_count;
             tex_mb_snap = g_tex_mb;
@@ -5185,11 +5644,13 @@ int main(int argc, char *argv[]) {
 
                 int rcount = 0;
                 if (g_cw.count > 0 && rcount < HUI_MAX_HOME_ROWS) {
-                    int vis_row = (abs(rcount - home_stage_row) <= 3);
+                    int vis_row = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
+                    int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
+                    int foc_i = (rcount == home_stage_row) ? col : -1;
                     int n = fill_viewbuf_locked(&vb_cw, &g_cw,
-                                                vis_row ? (col - 3) : 999999,
-                                                vis_row ? (col + 11) : -1, 1);
+                                                vis_row ? (col - 1) : 999999,
+                                                vis_row ? (col + 10) : -1, 1, foc_i, rprio, now_ms);
                     hm.home_rows[rcount].title = "متابعة المشاهدة";
                     hm.home_rows[rcount].items = vb_cw.views;
                     home_row_views_w[rcount] = vb_cw.views;
@@ -5198,11 +5659,13 @@ int main(int argc, char *argv[]) {
                     rcount++;
                 }
                 if (g_hero.count > 0 && rcount < HUI_MAX_HOME_ROWS) {
-                    int vis_row = (abs(rcount - home_stage_row) <= 3);
+                    int vis_row = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
+                    int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
+                    int foc_i = (rcount == home_stage_row) ? col : -1;
                     int n = fill_viewbuf_locked(&vb_hero, &g_hero,
-                                                vis_row ? (col - 3) : 999999,
-                                                vis_row ? (col + 11) : -1, 0);
+                                                vis_row ? (col - 1) : 999999,
+                                                vis_row ? (col + 10) : -1, 0, foc_i, rprio, now_ms);
                     hm.home_rows[rcount].title = "أحدث الأعمال";
                     hm.home_rows[rcount].items = vb_hero.views;
                     home_row_views_w[rcount] = vb_hero.views;
@@ -5213,11 +5676,14 @@ int main(int argc, char *argv[]) {
                 for (int gi = 0; gi < g_home_group_count && rcount < HUI_MAX_HOME_ROWS; gi++) {
                     if (g_home_groups[gi].list.count == 0) continue;
                     snprintf(group_titles[gi], sizeof(group_titles[gi]), "%s", g_home_groups[gi].title);
-                    int vis_row = (abs(rcount - home_stage_row) <= 3);
+                    int vis_row = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
+                    int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
-                    int vlo = vis_row ? (col - 3) : 999999;
-                    int vhi = vis_row ? (col + 11) : -1;
-                    int n = fill_viewbuf_locked(&vb_groups[gi], &g_home_groups[gi].list, vlo, vhi, 0);
+                    int foc_i = (rcount == home_stage_row) ? col : -1;
+                    int vlo = vis_row ? (col - 1) : 999999;
+                    int vhi = vis_row ? (col + 10) : -1;
+                    int n = fill_viewbuf_locked(&vb_groups[gi], &g_home_groups[gi].list,
+                                                vlo, vhi, 0, foc_i, rprio, now_ms);
                     hm.home_rows[rcount].title = group_titles[gi];
                     hm.home_rows[rcount].items = vb_groups[gi].views;
                     home_row_views_w[rcount] = vb_groups[gi].views;
@@ -5228,10 +5694,12 @@ int main(int argc, char *argv[]) {
                 }
                 if (g_collection_count > 0 && rcount < HUI_MAX_HOME_ROWS &&
                     viewbuf_ensure(&vb_franchises, g_collection_count)) {
-                    int vis_row = (abs(rcount - home_stage_row) <= 3);
+                    int vis_row = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
+                    int rprio = (rcount == home_stage_row || rcount == home_stage_row + 1) ? 2 : 1;
                     int col = home_col[rcount];
-                    int vlo = vis_row ? (col - 3) : 999999;
-                    int vhi = vis_row ? (col + 11) : -1;
+                    int foc_i = (rcount == home_stage_row) ? col : -1;
+                    int vlo = vis_row ? (col - 1) : 999999;
+                    int vhi = vis_row ? (col + 10) : -1;
                     for (int ci = 0; ci < g_collection_count; ci++) {
                         memset(&vb_franchises.items[ci], 0, sizeof(CatalogItem));
                         snprintf(vb_franchises.items[ci].id, sizeof(vb_franchises.items[ci].id), "%.31s", g_collections[ci].id);
@@ -5240,8 +5708,11 @@ int main(int argc, char *argv[]) {
                         vb_franchises.items[ci].kind = 3;
                         SDL_Texture *ftex = NULL, *ffrost = NULL;
                         uint32_t facc = 0;
+                        Uint8 falpha = 255;
                         if (ci >= vlo && ci <= vhi) {
-                            poster_cache_get_or_queue_ex_locked(vb_franchises.items[ci].poster_url, &ftex, &ffrost, &facc);
+                            int prio = (ci == foc_i) ? 3 : rprio;
+                            poster_cache_get_or_queue_ex_locked(vb_franchises.items[ci].poster_url, prio, now_ms,
+                                                                &ftex, &ffrost, &facc, &falpha);
                         }
                         vb_franchises.views[ci] = (HuiCardView){
                             .id = vb_franchises.items[ci].id,
@@ -5251,7 +5722,8 @@ int main(int argc, char *argv[]) {
                             .kind = 3,
                             .tex = ftex,
                             .frost_tex = ffrost,
-                            .accent_rgb = facc
+                            .accent_rgb = facc,
+                            .tex_alpha = falpha
                         };
                     }
                     hm.home_rows[rcount].title = "السلاسل والمجموعات";
@@ -5292,7 +5764,7 @@ int main(int argc, char *argv[]) {
                 if (vis_row < 0) vis_row = 0;
                 int vlo = (vis_row > 1 ? vis_row - 1 : 0) * 5;
                 int vhi = (vis_row + 4) * 5 - 1;
-                int n = fill_viewbuf_locked(&vb_grid, src, vlo, vhi, 0);
+                int n = fill_viewbuf_locked(&vb_grid, src, vlo, vhi, 0, col_sel, 2, now_ms);
                 hm.grid_title = col_title;
                 hm.grid_show_back = 1;
                 hm.grid_items = vb_grid.views;
@@ -5307,7 +5779,7 @@ int main(int argc, char *argv[]) {
                 if (vis_row < 0) vis_row = 0;
                 int vlo = (vis_row > 1 ? vis_row - 1 : 0) * 5;
                 int vhi = (vis_row + 4) * 5 - 1;
-                int n = fill_viewbuf_locked(&vb_search, &g_search_list, vlo, vhi, 0);
+                int n = fill_viewbuf_locked(&vb_search, &g_search_list, vlo, vhi, 0, search_sel_idx, 2, now_ms);
                 hm.search_results = vb_search.views;
                 hm.search_count = n;
                 hm.search_loading = g_search_list.loading;
@@ -5319,7 +5791,9 @@ int main(int argc, char *argv[]) {
                 sd_series_snap = g_series_detail.series;
                 SDL_Texture *stex = NULL, *sfrost = NULL;
                 uint32_t sacc = 0;
-                poster_cache_get_or_queue_ex_locked(sd_series_snap.poster_url, &stex, &sfrost, &sacc);
+                Uint8 salpha = 255;
+                poster_cache_get_or_queue_ex_locked(sd_series_snap.poster_url, 3, now_ms,
+                                                    &stex, &sfrost, &sacc, &salpha);
                 hm.sd_series = (HuiCardView){
                     .id = sd_series_snap.id,
                     .title = sd_series_snap.title,
@@ -5328,7 +5802,8 @@ int main(int argc, char *argv[]) {
                     .kind = sd_series_snap.kind,
                     .tex = stex,
                     .frost_tex = sfrost,
-                    .accent_rgb = sacc
+                    .accent_rgb = sacc,
+                    .tex_alpha = salpha
                 };
                 snprintf(sd_story_snap, sizeof(sd_story_snap), "%s", g_series_detail.story);
                 snprintf(sd_genres_snap, sizeof(sd_genres_snap), "%s", g_series_detail.genres);
@@ -5346,7 +5821,7 @@ int main(int argc, char *argv[]) {
                 hm.sd_staff = sd_staff_snap;
                 hm.sd_staff_count = sd_staff_cnt;
                 int rec_n = fill_viewbuf_locked(&vb_sd_recs, &g_series_detail.recommendations,
-                                                sd_rec_sel - 2, sd_rec_sel + 8, 0);
+                                                sd_rec_sel - 2, sd_rec_sel + 8, 0, sd_rec_sel, 2, now_ms);
                 hm.sd_recs = vb_sd_recs.views;
                 hm.sd_rec_count = rec_n;
                 hm.sd_rec_loading = g_series_detail.recommendations.loading;
@@ -5396,6 +5871,8 @@ int main(int argc, char *argv[]) {
 
             /* Update Unfold tweens, smooth scrolls, ambient color target, and lazy synopsis debounce */
             uint32_t target_accent = 0;
+            float k22 = 1.0f - powf(0.78f, dt * 60.0f);
+            float k24 = 1.0f - powf(0.76f, dt * 60.0f);
             if (active_screen == HUI_SCREEN_HOME) {
                 if (hm.home_row_count > 0) {
                     if (home_stage_row < 0) home_stage_row = 0;
@@ -5462,7 +5939,7 @@ int main(int argc, char *argv[]) {
             } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
                 if (col_sel >= hm.grid_count && hm.grid_count > 0) col_sel = hm.grid_count - 1;
                 float ty = hui_browse_target_scroll_y(col_sel, 202);
-                col_scroll_y += (ty - col_scroll_y) * 0.22f;
+                col_scroll_y += (ty - col_scroll_y) * k22;
                 if (fabsf(ty - col_scroll_y) < 0.5f) col_scroll_y = ty;
                 hm.grid_sel_idx = col_sel;
                 hm.grid_scroll_y = col_scroll_y;
@@ -5472,7 +5949,7 @@ int main(int argc, char *argv[]) {
             } else if (active_screen == HUI_SCREEN_SEARCH) {
                 if (search_sel_idx >= hm.search_count && hm.search_count > 0) search_sel_idx = hm.search_count - 1;
                 float ty_srch = (search_zone == 2) ? hui_search_target_scroll_y(search_sel_idx) : 0.0f;
-                search_scroll_y += (ty_srch - search_scroll_y) * 0.22f;
+                search_scroll_y += (ty_srch - search_scroll_y) * k22;
                 if (fabsf(ty_srch - search_scroll_y) < 0.5f) search_scroll_y = ty_srch;
                 hm.search_query = search_query;
                 hm.search_editing = search_editing;
@@ -5490,16 +5967,16 @@ int main(int argc, char *argv[]) {
                 if (sd_staff_sel >= hm.sd_staff_count && hm.sd_staff_count > 0) sd_staff_sel = hm.sd_staff_count - 1;
                 if (sd_rec_sel >= hm.sd_rec_count && hm.sd_rec_count > 0) sd_rec_sel = hm.sd_rec_count - 1;
                 float tx_s = hui_sd_target_season_scroll_x(sd_active_sidx, sd_season_cnt);
-                sd_season_scroll_x += (tx_s - sd_season_scroll_x) * 0.24f;
+                sd_season_scroll_x += (tx_s - sd_season_scroll_x) * k24;
                 if (fabsf(tx_s - sd_season_scroll_x) < 0.5f) sd_season_scroll_x = tx_s;
                 float tx_st = hui_sd_target_staff_scroll_x(sd_staff_sel, hm.sd_staff_count);
-                sd_staff_scroll_x += (tx_st - sd_staff_scroll_x) * 0.24f;
+                sd_staff_scroll_x += (tx_st - sd_staff_scroll_x) * k24;
                 if (fabsf(tx_st - sd_staff_scroll_x) < 0.5f) sd_staff_scroll_x = tx_st;
                 float tx_rc = hui_sd_target_rec_scroll_x(sd_rec_sel, hm.sd_rec_count);
-                sd_rec_scroll_x += (tx_rc - sd_rec_scroll_x) * 0.24f;
+                sd_rec_scroll_x += (tx_rc - sd_rec_scroll_x) * k24;
                 if (fabsf(tx_rc - sd_rec_scroll_x) < 0.5f) sd_rec_scroll_x = tx_rc;
                 float ty_sd = hui_sd_target_scroll_y_ex(sd_zone, sd_ep_sel, hm.sd_episode_count);
-                sd_scroll_y += (ty_sd - sd_scroll_y) * 0.22f;
+                sd_scroll_y += (ty_sd - sd_scroll_y) * k22;
                 if (fabsf(ty_sd - sd_scroll_y) < 0.5f) sd_scroll_y = ty_sd;
                 hm.sd_zone = sd_zone;
                 hm.sd_ep_sel = sd_ep_sel;
@@ -5568,18 +6045,30 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    pthread_mutex_lock(&g_data_lock);
-    g_poster_workers_running = 0;
-    pthread_cond_broadcast(&g_poster_cond);
-    pthread_mutex_unlock(&g_data_lock);
-    for (int pw = 0; pw < 4; pw++) {
-        if (poster_tid_ok[pw]) pthread_join(poster_tids[pw], NULL);
-    }
-
+    /* 1. Save active playback progress & stop hardware video BEFORE any thread joins */
     if (search_ime_active) SDL_StopTextInput();
     if (mode_player) save_active_progress_meta(playing_id, playing_title, playing_poster, playing_year, playing_kind);
     video_shutdown();
     subs_clear(&g_subs);
+
+    /* 2. Abort in-flight libcurl transfers (<50ms) and invalidate ALL detached thread seqs */
+    http_begin_shutdown();
+    pthread_mutex_lock(&g_data_lock);
+    g_poster_workers_running = 0;
+    g_home_seq++;
+    g_search_list.seq++;
+    g_series_detail.seq++;
+    g_col_videos.seq++;
+    g_play_req_seq++;
+    g_stream_req_seq++;
+    g_sub_switch_seq++;
+    pthread_cond_broadcast(&g_poster_cond);
+    pthread_mutex_unlock(&g_data_lock);
+
+    /* 3. Join poster worker pool (exits immediately thanks to http_begin_shutdown) */
+    for (int pw = 0; pw < POSTER_WORKERS; pw++) {
+        if (poster_tid_ok[pw]) pthread_join(poster_tids[pw], NULL);
+    }
 
     viewbuf_free(&vb_hero);
     viewbuf_free(&vb_cw);
@@ -5606,6 +6095,7 @@ int main(int argc, char *argv[]) {
         free(g_posters[i].frost_ready);
     }
     free(g_sub_res.sub_bytes);
+    g_sub_res.sub_bytes = NULL;
     pthread_mutex_unlock(&g_data_lock);
 
     text_engine_destroy(te);

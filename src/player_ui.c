@@ -1,4 +1,5 @@
 #include "player_ui.h"
+#include "ui_fx.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -8,20 +9,23 @@
 #include <string.h>
 
 /* ============================================================================
- * Palette (Streaming Dark + #FF4B33 Accent + Crisp White Focus / Dark Content)
+ * Palette (Origin Liquid Glass + Dynamic Poster Accent Fallback #FF4B33)
  * ============================================================================ */
-static const SDL_Color COL_ACCENT       = { 255,  75,  51, 255 }; /* #FF4B33 */
 static const SDL_Color COL_WHITE        = { 255, 255, 255, 255 };
-static const SDL_Color COL_DARK_FG      = {  16,  18,  24, 255 };
 static const SDL_Color COL_TEXT_SUB     = { 184, 184, 194, 255 }; /* #B8B8C2 */
-static const SDL_Color COL_SURFACE      = { 255, 255, 255,  36 };
-static const SDL_Color COL_SURFACE_DIM  = { 255, 255, 255,  14 };
 static const SDL_Color COL_FG_DIM       = { 255, 255, 255,  72 };
-static const SDL_Color COL_SURFACE_ROW  = { 255, 255, 255,  24 };
-static const SDL_Color COL_PANEL_BG     = {  14,  15,  21, 245 };
-static const SDL_Color COL_PANEL_BORDER = { 255, 255, 255,  34 };
-static const SDL_Color COL_TRACK_BG     = { 255, 255, 255,  64 };
 static const SDL_Color COL_SHADOW       = {   0,   0,   0, 110 };
+
+static SDL_Color pui_accent_color(const PlayerUiModel *m) {
+    uint32_t rgb = (m && m->accent_rgb != 0) ? m->accent_rgb : UI_ACCENT_FALLBACK_RGB;
+    SDL_Color c = {
+        (Uint8)((rgb >> 16) & 0xFFu),
+        (Uint8)((rgb >> 8) & 0xFFu),
+        (Uint8)(rgb & 0xFFu),
+        255
+    };
+    return c;
+}
 
 /* Safe margins & geometry constants (1920x1080) */
 #define SAFE_X          96
@@ -92,7 +96,7 @@ typedef enum {
     PUI_ICON_COUNT
 } PuiIconId;
 
-#define CIRCLE_CACHE_MAX 40
+#define CIRCLE_CACHE_MAX 128
 
 typedef struct {
     int radius;
@@ -542,7 +546,7 @@ static void draw_icon(SDL_Renderer *ren, PuiIconId id, int cx, int cy, int draw_
     SDL_RenderCopy(ren, tex, NULL, &dst);
 }
 
-static void draw_buffering_spinner(SDL_Renderer *ren, int cx, int cy, int64_t now_ms) {
+static void draw_buffering_spinner(SDL_Renderer *ren, int cx, int cy, int64_t now_ms, SDL_Color accent) {
     const int dots = 10;
     const int orbit_r = 34;
     int phase = (int)((now_ms / 85) % dots);
@@ -555,7 +559,7 @@ static void draw_buffering_spinner(SDL_Renderer *ren, int cx, int cy, int64_t no
         if (alpha < 40) alpha = 40;
         int rad = (dist == 0) ? 7 : 5;
         SDL_Color c = (dist == 0)
-            ? COL_ACCENT
+            ? accent
             : (SDL_Color){ 245, 247, 252, (Uint8)alpha };
         draw_aa_circle_fill(ren, dx, dy, rad, c);
     }
@@ -1127,11 +1131,12 @@ int pui_hit_test_popup(const PlayerUiModel *m, int mx, int my) {
  * ============================================================================ */
 void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
     if (!ren || !te || !m) return;
+    SDL_Color accent = pui_accent_color(m);
 
     /* Optional Developer HUD */
     if (m->show_dev_hud) {
         SDL_Rect hbox = { 210, SAFE_Y + 6, 1280, 56 };
-        ui_fill_rounded_rect(ren, hbox, 12, (SDL_Color){ 10, 12, 16, 195 });
+        ui_fx_draw_glass_pill(ren, hbox, 20, 0.85f, accent, 0.0f);
         char hud[256];
         double pr = (m->play_rate > 0.05) ? m->play_rate : 1.0;
         snprintf(hud, sizeof(hud),
@@ -1143,42 +1148,42 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
                         (SDL_Color){ 145, 225, 250, 240 }, TEXT_ALIGN_LEFT, hbox.w - 40, 0);
     }
 
-    /* Toast feedback pill */
+    /* Toast feedback pill (r = 36) */
     if (m->show_toast && m->toast_msg && m->toast_msg[0]) {
         SDL_Rect tbox = { 560, 140, 800, 72 };
-        ui_fill_rounded_rect(ren, tbox, 16, COL_PANEL_BG);
-        ui_stroke_rounded_rect(ren, tbox, 16, 2, COL_PANEL_BORDER);
+        ui_fx_draw_glass_pill(ren, tbox, 36, 1.02f, accent, 0.0f);
         text_draw_mid_w(te, m->toast_msg, 960, tbox.y + tbox.h / 2, 32, TEXT_WEIGHT_MEDIUM,
                         COL_WHITE, TEXT_ALIGN_CENTER, tbox.w - 48, 0);
     }
 
-    /* Cumulative Seek Feedback Pill (e.g. "+20 ث" / "-30 ث") */
+    /* Cumulative Seek Feedback Pill (r = 37) */
     if (m->show_seek_accum && m->seek_accum_sec != 0 && m->popup == PUI_POPUP_NONE) {
         SDL_Rect sbox = { 820, 344, 280, 74 };
-        ui_fill_rounded_rect(ren, sbox, 37, (SDL_Color){ 14, 15, 21, 225 });
-        ui_stroke_rounded_rect(ren, sbox, 37, 2, COL_ACCENT);
+        ui_fx_draw_glass_pill(ren, sbox, 37, 1.02f, accent, 0.0f);
+        ui_stroke_rounded_rect(ren, sbox, 37, 2, accent);
         char slbl[48];
         snprintf(slbl, sizeof(slbl), "%+d ث", m->seek_accum_sec);
         text_draw_mid_w(te, slbl, sbox.x + sbox.w / 2, sbox.y + sbox.h / 2,
                         36, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_CENTER, sbox.w - 28, 0);
     }
 
-    /* Buffering / Switching / Loading spinner */
+    /* Buffering / Switching / Loading spinner disc (116x116, r = 58) */
     int is_busy = m->stream_fetching ||
                   m->vst.state == VIDEO_STATE_LOADING ||
                   m->vst.state == VIDEO_STATE_BUFFERING ||
                   m->vst.state == VIDEO_STATE_SWITCHING_QUALITY ||
                   m->vst.state == VIDEO_STATE_RECOVERING;
     if (is_busy && !m->vst.has_error && !m->stream_failed) {
-        draw_aa_circle_fill(ren, 960, 516, 58, (SDL_Color){ 10, 12, 18, 185 });
-        draw_buffering_spinner(ren, 960, 516, m->now_ms);
+        SDL_Rect disc = { 960 - 58, 516 - 58, 116, 116 };
+        ui_fx_draw_glass_pill(ren, disc, 58, 0.96f, accent, 0.0f);
+        draw_buffering_spinner(ren, 960, 516, m->now_ms, accent);
     }
 
-    /* Error overlay */
+    /* Error overlay (r = 24, Retry pill r = 40) */
     if (m->vst.has_error || m->stream_failed) {
         SDL_Rect ebox = { 480, 360, 960, 326 };
-        ui_fill_rounded_rect(ren, ebox, 20, COL_PANEL_BG);
-        ui_stroke_rounded_rect(ren, ebox, 20, 2, COL_ACCENT);
+        ui_fx_draw_glass_pill(ren, ebox, 24, 0.96f, accent, 0.0f);
+        ui_stroke_rounded_rect(ren, ebox, 24, 2, accent);
         text_draw_w(te, "تعذر تشغيل البث", 960, 398, 44, TEXT_WEIGHT_BOLD,
                     COL_WHITE, TEXT_ALIGN_CENTER, 880, 0);
         const char *emsg = m->stream_failed ? m->stream_err : m->vst.error_msg;
@@ -1186,34 +1191,33 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
                     COL_TEXT_SUB, TEXT_ALIGN_CENTER, 880, 0);
         SDL_Rect rbtn = pui_retry_btn_rect();
         SDL_Rect rscaled = scale_rect_center(rbtn, 1.06f);
-        ui_fill_rounded_rect(ren, rscaled, 16, COL_WHITE);
+        ui_fx_draw_focus_pill(ren, rscaled, 40, accent, 1.0f, 1.0f);
         text_draw_mid_w(te, "إعادة المحاولة", rscaled.x + rscaled.w / 2, rscaled.y + rscaled.h / 2,
-                        32, TEXT_WEIGHT_BOLD, COL_DARK_FG, TEXT_ALIGN_CENTER, rscaled.w - 32, 0);
+                        32, TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_CENTER, rscaled.w - 32, 0);
     }
 
-    /* Floating Skip Intro pill (works even when OSD is hidden; suppressed during Next Ep card) */
+    /* Floating Skip Intro pill (r = 37) */
     if (m->show_skip_intro && !m->show_next_ep_card &&
         m->popup == PUI_POPUP_NONE && !m->vst.has_error && !m->stream_failed) {
         SDL_Rect base_r = pui_skip_intro_btn_rect(m->show_osd);
         int foc = (m->focus_zone == PUI_ZONE_SKIP_INTRO);
-        SDL_Rect r = foc ? scale_rect_center(base_r, 1.08f) : base_r;
-        SDL_Rect sh = { r.x - 4, r.y + 6, r.w + 8, r.h + 4 };
-        ui_fill_rounded_rect(ren, sh, 20, COL_SHADOW);
-        ui_fill_rounded_rect(ren, r, 18, foc ? COL_WHITE : (SDL_Color){ 16, 18, 26, 232 });
-        if (!foc) ui_stroke_rounded_rect(ren, r, 18, 2, COL_ACCENT);
-        SDL_Color fg = foc ? COL_DARK_FG : COL_WHITE;
-        draw_icon(ren, PUI_ICON_NEXT_EP, r.x + 42, r.y + r.h / 2, 30, foc ? COL_DARK_FG : COL_ACCENT);
+        SDL_Rect r = foc ? scale_rect_center(base_r, 1.06f) : base_r;
+        if (foc) {
+            ui_fx_draw_focus_pill(ren, r, 37, accent, 1.0f, 1.0f);
+        } else {
+            ui_fx_draw_glass_pill(ren, r, 37, 0.96f, accent, 0.0f);
+            ui_stroke_rounded_rect(ren, r, 37, 2, accent);
+        }
+        draw_icon(ren, PUI_ICON_NEXT_EP, r.x + 42, r.y + r.h / 2, 30, foc ? COL_WHITE : accent);
         text_draw_mid_w(te, "تخطي المقدمة", r.x + r.w - 28, r.y + r.h / 2, 30,
-                        TEXT_WEIGHT_BOLD, fg, TEXT_ALIGN_RIGHT, r.w - 86, 0);
+                        TEXT_WEIGHT_BOLD, COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 86, 0);
     }
 
-    /* Floating Auto-Play Next Episode countdown card (works even when OSD is hidden) */
+    /* Floating Auto-Play Next Episode countdown card (r = 24, buttons r = 29) */
     if (m->show_next_ep_card && m->popup == PUI_POPUP_NONE && !m->vst.has_error && !m->stream_failed) {
         SDL_Rect card = pui_next_ep_card_rect();
-        SDL_Rect sh = { card.x - 6, card.y + 8, card.w + 12, card.h + 6 };
-        ui_fill_rounded_rect(ren, sh, 22, COL_SHADOW);
-        ui_fill_rounded_rect(ren, card, 20, COL_PANEL_BG);
-        ui_stroke_rounded_rect(ren, card, 20, 2, COL_ACCENT);
+        ui_fx_draw_glass_pill(ren, card, 24, 0.96f, accent, 0.0f);
+        ui_stroke_rounded_rect(ren, card, 24, 2, accent);
 
         int secs = m->next_ep_countdown_sec > 0 ? m->next_ep_countdown_sec : 0;
         char hdr[96];
@@ -1229,18 +1233,28 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         SDL_Rect can_b = pui_next_ep_cancel_rect();
         int now_foc = (m->focus_zone == PUI_ZONE_NEXT_EP && m->focus_col == 0);
         int can_foc = (m->focus_zone == PUI_ZONE_NEXT_EP && m->focus_col == 1);
-        SDL_Rect now_r = now_foc ? scale_rect_center(now_b, 1.07f) : now_b;
-        SDL_Rect can_r = can_foc ? scale_rect_center(can_b, 1.07f) : can_b;
+        SDL_Rect now_r = now_foc ? scale_rect_center(now_b, 1.06f) : now_b;
+        SDL_Rect can_r = can_foc ? scale_rect_center(can_b, 1.06f) : can_b;
 
-        ui_fill_rounded_rect(ren, now_r, 14, now_foc ? COL_WHITE : COL_ACCENT);
+        if (now_foc) {
+            ui_fx_draw_focus_pill(ren, now_r, 29, accent, 1.0f, 1.0f);
+        } else {
+            ui_fx_draw_glass_pill(ren, now_r, 29, 1.02f, accent, 0.0f);
+            ui_fill_rounded_rect(ren, now_r, 29, (SDL_Color){ accent.r, accent.g, accent.b, 92 });
+            ui_stroke_rounded_rect(ren, now_r, 29, 1, (SDL_Color){ 255, 255, 255, 96 });
+        }
         text_draw_mid_w(te, "تشغيل الآن", now_r.x + now_r.w / 2, now_r.y + now_r.h / 2,
-                        28, TEXT_WEIGHT_BOLD, now_foc ? COL_DARK_FG : COL_WHITE,
+                        28, TEXT_WEIGHT_BOLD, COL_WHITE,
                         TEXT_ALIGN_CENTER, now_r.w - 16, 0);
 
-        ui_fill_rounded_rect(ren, can_r, 14, can_foc ? COL_WHITE : COL_SURFACE);
+        if (can_foc) {
+            ui_fx_draw_focus_pill(ren, can_r, 29, accent, 1.0f, 1.0f);
+        } else {
+            ui_fx_draw_glass_pill(ren, can_r, 29, 0.88f, accent, 0.0f);
+        }
         text_draw_mid_w(te, "إلغاء", can_r.x + can_r.w / 2, can_r.y + can_r.h / 2,
                         28, can_foc ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                        can_foc ? COL_DARK_FG : COL_WHITE, TEXT_ALIGN_CENTER, can_r.w - 16, 0);
+                        COL_WHITE, TEXT_ALIGN_CENTER, can_r.w - 16, 0);
     }
 
     if (!m->show_osd) return;
@@ -1249,19 +1263,18 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
     draw_scrim_top(ren, SCRIM_TOP_H);
     draw_scrim_bottom(ren, SCRIM_BOT_H);
 
-    /* 2. Top Zone: Back button + Title + Episode Subtitle + Quality & Speed Badges */
+    /* 2. Top Zone: Liquid-Glass Back Button (80x80, r = 40) + Title + Header Badges (r = 24) */
     if (m->popup == PUI_POPUP_NONE) {
-        SDL_Rect back_r = pui_back_btn_rect();
+        SDL_Rect back_b = pui_back_btn_rect();
         int back_foc = (m->focus_zone == PUI_ZONE_TOP);
-        int bcx = back_r.x + back_r.w / 2;
-        int bcy = back_r.y + back_r.h / 2;
-        int brad = back_foc ? 44 : 40;
+        SDL_Rect back_r = back_foc ? scale_rect_center(back_b, 1.1f) : back_b;
         if (back_foc) {
-            draw_aa_circle_fill(ren, bcx, bcy + 4, brad + 4, COL_SHADOW);
+            ui_fx_draw_focus_pill(ren, back_r, 44, accent, 1.0f, 1.0f);
+        } else {
+            ui_fx_draw_glass_pill(ren, back_b, 40, 0.88f, accent, 0.0f);
         }
-        draw_aa_circle_fill(ren, bcx, bcy, brad, back_foc ? COL_WHITE : COL_SURFACE);
-        draw_icon(ren, PUI_ICON_BACK, bcx, bcy, back_foc ? 42 : 38,
-                  back_foc ? COL_DARK_FG : COL_WHITE);
+        draw_icon(ren, PUI_ICON_BACK, back_r.x + back_r.w / 2, back_r.y + back_r.h / 2,
+                  back_foc ? 42 : 38, COL_WHITE);
     }
 
     if (m->title && m->title[0]) {
@@ -1274,14 +1287,14 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
     int badge_y = SAFE_Y + 72;
     if (m->quality_label && m->quality_label[0]) {
         SDL_Rect qpill = { badge_x - 144, badge_y, 144, 48 };
-        ui_fill_rounded_rect(ren, qpill, 10, (SDL_Color){ 255, 255, 255, 36 });
+        ui_fx_draw_glass_pill(ren, qpill, 24, 0.90f, accent, 0.0f);
         text_draw_mid_w(te, m->quality_label, qpill.x + qpill.w / 2, qpill.y + qpill.h / 2,
                         30, TEXT_WEIGHT_MEDIUM, COL_WHITE, TEXT_ALIGN_CENTER, qpill.w - 16, 0);
         badge_x -= 160;
     }
     if (m->play_rate > 0.05 && fabs(m->play_rate - 1.0) >= 0.05) {
         SDL_Rect rpill = { badge_x - 116, badge_y, 116, 48 };
-        ui_fill_rounded_rect(ren, rpill, 10, COL_ACCENT);
+        ui_fx_draw_focus_pill(ren, rpill, 24, accent, 1.0f, 1.0f);
         char rtxt[16];
         snprintf(rtxt, sizeof(rtxt), "%.2gx", m->play_rate);
         text_draw_mid_w(te, rtxt, rpill.x + rpill.w / 2, rpill.y + rpill.h / 2,
@@ -1294,7 +1307,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
                         TEXT_WEIGHT_MEDIUM, COL_TEXT_SUB, TEXT_ALIGN_RIGHT, sub_max_w, 0);
     }
 
-    /* 3. Center Zone: 3 buttons (Movies) or 5 buttons (Series with Prev/Next Episode) */
+    /* 3. Center Zone: Liquid-Glass Transport Buttons (3 Movies / 5 Series) */
     if (!is_busy && !m->vst.has_error && !m->stream_failed && m->popup == PUI_POPUP_NONE) {
         int is_ser = m->is_series_ep ? 1 : 0;
         int cnt = is_ser ? 5 : 3;
@@ -1304,9 +1317,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         snprintf(step_lbl, sizeof(step_lbl), "%d", step);
 
         for (int c = 0; c < cnt; c++) {
-            SDL_Rect r = pui_center_btn_rect_ex(c, is_ser);
-            int cx = r.x + r.w / 2;
-            int cy = r.y + r.h / 2;
+            SDL_Rect base_r = pui_center_btn_rect_ex(c, is_ser);
             int is_prev = (is_ser && c == 0);
             int is_next = (is_ser && c == 4);
             int is_primary = (c == play_col);
@@ -1314,16 +1325,18 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             int disabled = (is_prev && !m->has_prev_ep) || (is_next && !m->has_next_ep);
             int foc = (!disabled && m->focus_zone == PUI_ZONE_CENTER && m->focus_col == c);
 
-            int base_rad = r.w / 2;
-            int rad = foc ? (int)roundf((float)base_rad * 1.1f) : base_rad;
+            SDL_Rect r = foc ? scale_rect_center(base_r, 1.1f) : base_r;
+            int cx = r.x + r.w / 2;
+            int cy = r.y + r.h / 2;
+            int rad = r.w / 2;
 
             if (foc) {
-                draw_aa_circle_fill(ren, cx, cy + 6, rad + 6, COL_SHADOW);
+                ui_fx_draw_focus_pill(ren, r, rad, accent, 1.0f, 1.0f);
+            } else {
+                ui_fx_draw_glass_pill(ren, r, rad, disabled ? 0.55f : 0.90f, accent, 0.0f);
             }
-            SDL_Color bg = disabled ? COL_SURFACE_DIM : (foc ? COL_WHITE : COL_SURFACE);
-            SDL_Color fg = disabled ? COL_FG_DIM : (foc ? COL_DARK_FG : COL_WHITE);
-            draw_aa_circle_fill(ren, cx, cy, rad, bg);
 
+            SDL_Color fg = disabled ? COL_FG_DIM : COL_WHITE;
             if (is_primary) {
                 int isz = foc ? 74 : 66;
                 draw_icon(ren, m->vst.paused ? PUI_ICON_PLAY : PUI_ICON_PAUSE, cx, cy, isz, fg);
@@ -1340,13 +1353,14 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         }
     }
 
-    /* 4. Timeline Zone */
+    /* 4. Liquid-Glass Timeline Zone (TIMELINE_Y = 880) */
     if (m->popup == PUI_POPUP_NONE) {
         int tl_foc = (m->focus_zone == PUI_ZONE_TIMELINE);
         int bar_h = tl_foc ? 16 : 10;
         int bar_y = TIMELINE_Y - bar_h / 2;
         SDL_Rect track = { SAFE_X, bar_y, SAFE_W, bar_h };
-        ui_fill_rounded_rect(ren, track, bar_h / 2, COL_TRACK_BG);
+        ui_fill_rounded_rect(ren, track, bar_h / 2, (SDL_Color){ 255, 255, 255, 42 });
+        ui_stroke_rounded_rect(ren, track, bar_h / 2, 1, (SDL_Color){ 255, 255, 255, 36 });
 
         double ratio = (m->vst.duration_sec > 1.0) ? (m->vst.current_sec / m->vst.duration_sec) : 0.0;
         if (ratio < 0.0) ratio = 0.0;
@@ -1354,16 +1368,24 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         int fill_w = (int)round((double)SAFE_W * ratio);
         if (fill_w > 0) {
             SDL_Rect fill = { SAFE_X, bar_y, fill_w, bar_h };
-            ui_fill_rounded_rect(ren, fill, bar_h / 2, COL_ACCENT);
+            ui_fill_rounded_rect(ren, fill, bar_h / 2, accent);
+            if (fill_w > bar_h + 2) {
+                SDL_Rect hi = { SAFE_X + bar_h / 2, bar_y + 1, fill_w - bar_h, 3 };
+                SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(ren, 255, 255, 255, 65);
+                SDL_RenderFillRect(ren, &hi);
+            }
         }
         int knob_x = SAFE_X + fill_w;
         int knob_r = tl_foc ? 22 : 16;
         if (tl_foc) {
-            draw_aa_circle_fill(ren, knob_x, TIMELINE_Y + 3, knob_r + 4, COL_SHADOW);
+            draw_aa_circle_fill(ren, knob_x, TIMELINE_Y, knob_r + 10,
+                                (SDL_Color){ accent.r, accent.g, accent.b, 72 });
         }
+        draw_aa_circle_fill(ren, knob_x, TIMELINE_Y + 3, knob_r + 3, COL_SHADOW);
         draw_aa_circle_fill(ren, knob_x, TIMELINE_Y, knob_r, COL_WHITE);
         if (tl_foc) {
-            draw_aa_circle_stroke(ren, knob_x, TIMELINE_Y, knob_r, 4, COL_ACCENT);
+            draw_aa_circle_stroke(ren, knob_x, TIMELINE_Y, knob_r, 4, accent);
         }
 
         char tcur[24], tdur[24];
@@ -1374,7 +1396,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         text_draw_w(te, tdur, 1920 - SAFE_X, TIMELINE_Y - 56, 32, TEXT_WEIGHT_REGULAR,
                     COL_TEXT_SUB, TEXT_ALIGN_RIGHT, 260, 0);
 
-        /* 5. Bottom Tool Buttons (3 for Movies, 4 for Series with Episodes drawer) */
+        /* 5. Bottom Tool Capsules (h = 80, r = 40) */
         int is_ser = m->is_series_ep ? 1 : 0;
         int tool_cnt = is_ser ? 4 : 3;
         char tlbl[4][72];
@@ -1403,35 +1425,42 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
         for (int i = 0; i < tool_cnt; i++) {
             SDL_Rect base_r = pui_tool_btn_rect_ex(i, is_ser);
             int foc = (m->focus_zone == PUI_ZONE_TOOLS && m->focus_col == i);
-            SDL_Rect r = foc ? scale_rect_center(base_r, 1.1f) : base_r;
-            SDL_Color bg = foc ? COL_WHITE : COL_SURFACE;
-            SDL_Color fg = foc ? COL_DARK_FG : COL_WHITE;
+            SDL_Rect r = foc ? scale_rect_center(base_r, 1.07f) : base_r;
 
             if (foc) {
-                SDL_Rect sh = { r.x - 4, r.y + 4, r.w + 8, r.h + 4 };
-                ui_fill_rounded_rect(ren, sh, 18, COL_SHADOW);
+                ui_fx_draw_focus_pill(ren, r, 40, accent, 1.0f, 1.0f);
+            } else {
+                ui_fx_draw_glass_pill(ren, r, 40, 0.88f, accent, 0.0f);
             }
-            ui_fill_rounded_rect(ren, r, 16, bg);
 
             int icon_sz = foc ? 36 : 34;
             int icon_cx = r.x + r.w - 40;
             int cy = r.y + r.h / 2;
-            draw_icon(ren, ticons[i], icon_cx, cy, icon_sz, fg);
+            draw_icon(ren, ticons[i], icon_cx, cy, icon_sz, COL_WHITE);
             text_draw_mid_w(te, tlbl[i], icon_cx - 32, cy, 32,
                             foc ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                            fg, TEXT_ALIGN_RIGHT, r.w - 86, 0);
+                            COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 86, 0);
         }
     }
 
-    /* 6. Full-Height 640px Scrollable Side Panel */
+    /* 6. Full-Height 640px Frosted Glass Side Panel */
     if (m->popup != PUI_POPUP_NONE) {
         SDL_Rect box = pui_popup_box(m);
-        SDL_SetRenderDrawColor(ren, COL_PANEL_BG.r, COL_PANEL_BG.g, COL_PANEL_BG.b, COL_PANEL_BG.a);
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(ren, 14, 15, 22, 226);
         SDL_RenderFillRect(ren, &box);
 
+        /* Subtle 6% accent right-edge band */
+        SDL_Rect band_r = { PANEL_W - 180, 0, 180, 1080 };
+        ui_fx_draw_melt_ramp(ren, band_r, (SDL_Color){ accent.r, accent.g, accent.b, 16 }, 1);
+
+        /* Soft top sheen over top ~220px */
+        SDL_Rect sheen_r = { 0, 0, PANEL_W, 488 };
+        ui_fx_draw_top_sheen(ren, sheen_r, 24);
+
+        /* Crisp 2px WHITE_A(48) divider */
         SDL_Rect border_r = { PANEL_W - 2, 0, 2, 1080 };
-        SDL_SetRenderDrawColor(ren, COL_PANEL_BORDER.r, COL_PANEL_BORDER.g,
-                               COL_PANEL_BORDER.b, COL_PANEL_BORDER.a);
+        SDL_SetRenderDrawColor(ren, 255, 255, 255, 48);
         SDL_RenderFillRect(ren, &border_r);
 
         const char *ptitle = "الإعدادات";
@@ -1460,33 +1489,31 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             } else {
                 int sel = (e->item_idx == m->popup_sel);
                 SDL_Rect base_r = { PANEL_PAD_X, sy, PANEL_W - PANEL_PAD_X * 2, e->h };
-                SDL_Rect r = sel ? scale_rect_center(base_r, 1.07f) : base_r;
-                SDL_Color bg = sel ? COL_WHITE : COL_SURFACE_ROW;
-                SDL_Color fg = sel ? COL_DARK_FG : COL_WHITE;
+                SDL_Rect r = sel ? scale_rect_center(base_r, 1.05f) : base_r;
 
                 if (sel) {
-                    SDL_Rect sh = { r.x - 3, r.y + 4, r.w + 6, r.h + 4 };
-                    ui_fill_rounded_rect(ren, sh, 16, COL_SHADOW);
+                    ui_fx_draw_focus_pill(ren, r, 22, accent, 1.0f, 1.0f);
+                } else {
+                    ui_fx_draw_glass_pill(ren, r, 22, 0.88f, accent, 0.0f);
                 }
-                ui_fill_rounded_rect(ren, r, 14, bg);
 
                 int rcy = r.y + r.h / 2;
                 if (e->checked) {
                     draw_icon(ren, PUI_ICON_CHECK, r.x + 34, rcy, 34,
-                              sel ? COL_DARK_FG : COL_ACCENT);
+                              sel ? COL_WHITE : accent);
                 }
                 text_draw_mid_w(te, e->label, r.x + r.w - 24, rcy, 32,
                                 sel ? TEXT_WEIGHT_BOLD : TEXT_WEIGHT_MEDIUM,
-                                fg, TEXT_ALIGN_RIGHT, r.w - 86, 0);
+                                COL_WHITE, TEXT_ALIGN_RIGHT, r.w - 86, 0);
 
                 if (e->progress_pct > 0) {
                     SDL_Rect pbg = { r.x + 16, r.y + r.h - 10, r.w - 32, 5 };
-                    ui_fill_rounded_rect(ren, pbg, 2, (SDL_Color){ 0, 0, 0, 110 });
+                    ui_fill_rounded_rect(ren, pbg, 2, (SDL_Color){ 255, 255, 255, 38 });
                     int fw = (pbg.w * e->progress_pct) / 100;
                     if (fw < 10) fw = 10;
                     if (fw > pbg.w) fw = pbg.w;
                     SDL_Rect pfg = { pbg.x, pbg.y, fw, pbg.h };
-                    ui_fill_rounded_rect(ren, pfg, 2, COL_ACCENT);
+                    ui_fill_rounded_rect(ren, pfg, 2, sel ? COL_WHITE : accent);
                 }
             }
         }
@@ -1498,7 +1525,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             int track_y = PANEL_LIST_TOP + 8;
             int track_h = PANEL_LIST_H - 16;
             SDL_Rect sb_track = { track_x, track_y, 6, track_h };
-            ui_fill_rounded_rect(ren, sb_track, 3, (SDL_Color){ 255, 255, 255, 36 });
+            ui_fill_rounded_rect(ren, sb_track, 3, (SDL_Color){ 255, 255, 255, 28 });
 
             float ratio_h = (float)PANEL_LIST_H / (float)total_h;
             int thumb_h = (int)roundf((float)track_h * ratio_h);
@@ -1507,7 +1534,7 @@ void pui_render(SDL_Renderer *ren, TextEngine *te, const PlayerUiModel *m) {
             float ratio_pos = (max_s > 0) ? ((float)m->popup_scroll_y / (float)max_s) : 0.0f;
             int thumb_y = track_y + (int)roundf((float)(track_h - thumb_h) * ratio_pos);
             SDL_Rect sb_thumb = { track_x, thumb_y, 6, thumb_h };
-            ui_fill_rounded_rect(ren, sb_thumb, 3, COL_ACCENT);
+            ui_fill_rounded_rect(ren, sb_thumb, 3, accent);
         }
     }
 }

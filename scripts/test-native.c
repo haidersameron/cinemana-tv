@@ -1257,6 +1257,47 @@ static void test_origin_ui_fx_and_unfold(void) {
     printf("  PASS: Origin ui_fx (HSL palette, 96x54 frost blur, UiTween curves, Unfold zero-jitter, UiPtr tremor filter)\n");
 }
 
+#include "../src/http.h"
+#ifndef CINEMANA_HTTP_LINKED
+#include "../src/http.c"
+#endif
+
+static void test_v110_liquid_glass_and_pipeline(void) {
+    /* 1. Timeline click vs Magic Remote paired OK dedupe (150ms window) */
+    UiPtr ptr;
+    ui_ptr_init(&ptr);
+    ptr.last_btn_ms = 5000;
+    assert(ui_ptr_dedupe_event(&ptr, 0, 5050) == 0);
+    assert(ui_ptr_dedupe_event(&ptr, 0, 5149) == 0);
+    assert(ui_ptr_dedupe_event(&ptr, 0, 5150) == 1);
+    assert(ui_ptr_dedupe_event(&ptr, 1, 5200) == 0);
+    assert(ui_ptr_dedupe_event(&ptr, 1, 5350) == 1);
+
+    /* 2. PlayerUiModel.accent_rgb field contract */
+    PlayerUiModel pm;
+    memset(&pm, 0, sizeof(pm));
+    assert(pm.accent_rgb == 0);
+    pm.accent_rgb = 0x3A86FFu;
+    assert(pm.accent_rgb == 0x3A86FFu);
+
+    /* 3. HuiCardView.tex_alpha field contract (0 defaults to 255 in renderer) */
+    HuiCardView cv;
+    memset(&cv, 0, sizeof(cv));
+    assert(cv.tex_alpha == 0);
+    cv.tex_alpha = 180;
+    assert(cv.tex_alpha == 180);
+
+    /* 4. ui_fx_draw_vscrim linkage + NULL-renderer safety */
+    ui_fx_draw_vscrim(NULL, (SDL_Rect){ 0, 0, 1920, 360 }, (SDL_Color){ 14, 15, 20, 255 }, 0);
+    ui_fx_draw_vscrim(NULL, (SDL_Rect){ 0, 0, 1920, 360 }, (SDL_Color){ 14, 15, 20, 255 }, 1);
+
+    /* 5. http_begin_shutdown() linkage + safe pre-init invocation */
+    http_begin_shutdown();
+    http_global_cleanup();
+
+    printf("  PASS: v1.1.0 Liquid Glass & Shutdown (timeline/OK dedupe, accent_rgb, tex_alpha, ui_fx_draw_vscrim, http_begin_shutdown)\n");
+}
+
 int main(void) {
     printf("Running native C unit tests (ASan + UBSan)...\n");
     test_arabic_shaping();
@@ -1278,6 +1319,7 @@ int main(void) {
     test_v100_regression_fixes();
     test_v101_webos_luna_subscribe_and_seek();
     test_origin_ui_fx_and_unfold();
+    test_v110_liquid_glass_and_pipeline();
     printf("All native C unit tests passed cleanly.\n");
     return 0;
 }

@@ -36,6 +36,7 @@ typedef struct {
     SDL_Texture *tex;
     SDL_Texture *frost_tex;  /* 96x54 blurred frosted texture */
     uint32_t accent_rgb;     /* dominant color 0xRRGGBB (0 -> fallback) */
+    Uint8 tex_alpha;         /* 0 treated as 255 for backwards compatibility */
     const char *story;       /* optional lazy-fetched short synopsis */
     int duration_min;        /* optional duration in minutes */
 } HuiCardView;

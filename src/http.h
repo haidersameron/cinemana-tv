@@ -13,6 +13,7 @@ typedef struct {
 
 /* Initialize libcurl dynamically and configure the bundled CA certificate file. */
 int http_global_init(const char *ca_bundle_path);
+void http_begin_shutdown(void);
 void http_global_cleanup(void);
 
 /* Perform an HTTP(S) GET request reusing persistent TLS connections from the pool.

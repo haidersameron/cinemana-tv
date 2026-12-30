@@ -536,19 +536,21 @@ static struct {
     SDL_Renderer *ren;
     SDL_Texture *radial;
     SDL_Texture *sheen_v;
-    SDL_Texture *focus_grad_v;
     SDL_Texture *melt_lr;
     SDL_Texture *melt_rl;
     SDL_Texture *spec_arc;
+    SDL_Texture *vscrim_tb;
+    SDL_Texture *vscrim_bt;
 } g_fx = {0};
 
 void ui_fx_shutdown(void) {
     if (g_fx.radial) SDL_DestroyTexture(g_fx.radial);
     if (g_fx.sheen_v) SDL_DestroyTexture(g_fx.sheen_v);
-    if (g_fx.focus_grad_v) SDL_DestroyTexture(g_fx.focus_grad_v);
     if (g_fx.melt_lr) SDL_DestroyTexture(g_fx.melt_lr);
     if (g_fx.melt_rl) SDL_DestroyTexture(g_fx.melt_rl);
     if (g_fx.spec_arc) SDL_DestroyTexture(g_fx.spec_arc);
+    if (g_fx.vscrim_tb) SDL_DestroyTexture(g_fx.vscrim_tb);
+    if (g_fx.vscrim_bt) SDL_DestroyTexture(g_fx.vscrim_bt);
     memset(&g_fx, 0, sizeof(g_fx));
 }
 
@@ -647,22 +649,6 @@ static SDL_Texture *fx_spec_arc_tex(SDL_Renderer *ren) {
     return g_fx.spec_arc;
 }
 
-static SDL_Texture *fx_focus_grad_tex(SDL_Renderer *ren) {
-    fx_ensure(ren);
-    if (!g_fx.focus_grad_v) {
-        uint32_t px[64];
-        for (int i = 0; i < 64; i++) {
-            float t = (float)i / 63.0f;
-            /* Vertical top-bright -> bottom-rich gradient alpha */
-            float a = 242.0f - 48.0f * t;
-            uint8_t aa = clamp_u8((int)roundf(a));
-            px[i] = ((uint32_t)aa << 24) | 0x00FFFFFFu;
-        }
-        g_fx.focus_grad_v = fx_make_tex(ren, px, 1, 64);
-    }
-    return g_fx.focus_grad_v;
-}
-
 void ui_fx_draw_top_sheen(SDL_Renderer *ren, SDL_Rect r, Uint8 top_alpha) {
     if (!ren || r.w <= 4 || r.h <= 4 || top_alpha == 0) return;
     SDL_Texture *sh = fx_sheen_v_tex(ren);
@@ -673,6 +659,67 @@ void ui_fx_draw_top_sheen(SDL_Renderer *ren, SDL_Rect r, Uint8 top_alpha) {
     if (sh_h < 2) sh_h = 2;
     SDL_Rect dst = { r.x, r.y, r.w, sh_h };
     SDL_RenderCopy(ren, sh, NULL, &dst);
+}
+
+/* Smooth 4-layer concentric feathered drop shadow (eliminates sharp double-pill look) */
+static void fx_draw_feathered_shadow(SDL_Renderer *ren, SDL_Rect r, int radius, int tight) {
+    static const int k_wide_pad[4] = { 9, 6, 3, 1 };
+    static const int k_wide_dy[4]  = { 6, 5, 4, 2 };
+    static const Uint8 k_wide_a[4] = { 8, 11, 15, 20 };
+
+    static const int k_tight_pad[4] = { 6, 4, 2, 1 };
+    static const int k_tight_dy[4]  = { 4, 3, 2, 1 };
+    static const Uint8 k_tight_a[4] = { 6, 9, 12, 16 };
+
+    const int *pads = tight ? k_tight_pad : k_wide_pad;
+    const int *dys  = tight ? k_tight_dy  : k_wide_dy;
+    const Uint8 *as = tight ? k_tight_a   : k_wide_a;
+
+    for (int i = 0; i < 4; i++) {
+        int p = pads[i];
+        int dy = dys[i];
+        SDL_Rect sh = { r.x - p, r.y + dy - p, r.w + p * 2, r.h + p * 2 };
+        ui_fill_rounded_rect(ren, sh, radius + p, (SDL_Color){ 0, 0, 0, as[i] });
+    }
+}
+
+/* Strictly rounded top-half glass sheen: every scanline stays inside (radius - 1) */
+static void fx_draw_rounded_top_sheen(SDL_Renderer *ren, SDL_Rect r, int radius, Uint8 top_alpha) {
+    if (!ren || r.w <= 4 || r.h <= 4 || top_alpha == 0) return;
+    if (radius > r.h / 2) radius = r.h / 2;
+    if (radius > r.w / 2) radius = r.w / 2;
+
+    int sh_h = (int)roundf((float)r.h * 0.45f);
+    if (sh_h < 2) sh_h = 2;
+
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    float inner_r = (float)radius - 1.0f;
+    float denom = (sh_h > 2) ? (float)(sh_h - 2) : 1.0f;
+
+    for (int dy = 1; dy < sh_h; dy++) {
+        int x0 = 1;
+        if (dy < radius && radius > 1) {
+            float ry = (float)radius - (float)dy;
+            if (ry >= inner_r) {
+                x0 = radius;
+            } else {
+                float chord = sqrtf(inner_r * inner_r - ry * ry);
+                x0 = (int)ceilf((float)radius - chord);
+                if (x0 < 1) x0 = 1;
+            }
+        }
+        int sw = r.w - x0 * 2;
+        if (sw <= 0) continue;
+
+        float t = clampf01((float)(dy - 1) / denom);
+        float fade = (1.0f - t) * (1.0f - t);
+        Uint8 a = clamp_u8((int)roundf((float)top_alpha * fade));
+        if (a == 0) continue;
+
+        SDL_SetRenderDrawColor(ren, 255, 255, 255, a);
+        SDL_Rect row = { r.x + x0, r.y + dy, sw, 1 };
+        SDL_RenderFillRect(ren, &row);
+    }
 }
 
 void ui_fx_draw_glass_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
@@ -691,9 +738,8 @@ void ui_fx_draw_glass_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
     if (radius > r.h / 2) radius = r.h / 2;
     if (radius > r.w / 2) radius = r.w / 2;
 
-    /* 1. Soft drop shadow (y + 10, alpha 65) */
-    SDL_Rect sh = { r.x - 4, r.y + 10, r.w + 8, r.h };
-    ui_fill_rounded_rect(ren, sh, radius + 2, (SDL_Color){ 0, 0, 0, 65 });
+    /* 1. Smooth 4-layer feathered drop shadow */
+    fx_draw_feathered_shadow(ren, r, radius, 0);
 
     /* 2. Translucent dark glass body RGBA(16, 16, 24, 138) + subtle 8% ambient tint */
     float kb = clampf_range(k_bright, 0.5f, 1.4f);
@@ -703,27 +749,24 @@ void ui_fx_draw_glass_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
     Uint8 ba = clamp_u8((int)roundf(138.0f * (0.90f + 0.14f * kb)));
     ui_fill_rounded_rect(ren, r, radius, (SDL_Color){ br, bg, bb, ba });
 
-    /* 3. Top sheen gradient (top 45% fading WHITE_A(34) -> WHITE_A(0)), inset by radius/3 */
-    int inset = radius / 3;
-    if (inset < 4) inset = 4;
-    if (r.w > inset * 2 + 4) {
-        SDL_Rect sheen_r = { r.x + inset, r.y + 1, r.w - inset * 2, r.h };
-        Uint8 sa = clamp_u8((int)roundf(34.0f * kb));
-        ui_fx_draw_top_sheen(ren, sheen_r, sa);
-    }
+    /* 3. Strictly-rounded top sheen gradient (top 45%, zero corner/circle bleed) */
+    Uint8 sa = clamp_u8((int)roundf(34.0f * kb));
+    fx_draw_rounded_top_sheen(ren, r, radius, sa);
 
     /* 4. Crisp 1px outer rim WHITE_A(42) */
     Uint8 rim_a = clamp_u8((int)roundf(42.0f * kb));
     ui_stroke_rounded_rect(ren, r, radius, 1, (SDL_Color){ 255, 255, 255, rim_a });
 
-    /* 5. Bright top specular arc WHITE_A(95) */
-    SDL_Texture *arc = fx_spec_arc_tex(ren);
-    if (arc && r.w > radius) {
-        int aw = r.w - radius;
-        SDL_Rect adst = { r.x + (r.w - aw) / 2, r.y + 1, aw, 2 };
-        SDL_SetTextureColorMod(arc, 255, 255, 255);
-        SDL_SetTextureAlphaMod(arc, clamp_u8((int)roundf(95.0f * kb)));
-        SDL_RenderCopy(ren, arc, NULL, &adst);
+    /* 5. Bright top specular arc WHITE_A(95), confined strictly to flat top span */
+    int flat_w = r.w - radius * 2;
+    if (flat_w >= 12) {
+        SDL_Texture *arc = fx_spec_arc_tex(ren);
+        if (arc) {
+            SDL_Rect adst = { r.x + radius, r.y + 1, flat_w, 2 };
+            SDL_SetTextureColorMod(arc, 255, 255, 255);
+            SDL_SetTextureAlphaMod(arc, clamp_u8((int)roundf(95.0f * kb)));
+            SDL_RenderCopy(ren, arc, NULL, &adst);
+        }
     }
 }
 
@@ -737,7 +780,10 @@ void ui_fx_draw_focus_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
     if (radius > dr.h / 2) radius = dr.h / 2;
     if (radius > dr.w / 2) radius = dr.w / 2;
 
-    /* Base vertical accent fill */
+    /* 1. Soft tight 4-layer feathered shadow for elevation */
+    fx_draw_feathered_shadow(ren, dr, radius, 1);
+
+    /* 2. Base accent glass fill */
     SDL_Color base = {
         clamp_u8((int)accent.r),
         clamp_u8((int)accent.g),
@@ -746,23 +792,10 @@ void ui_fx_draw_focus_pill(SDL_Renderer *ren, SDL_Rect r, int radius,
     };
     ui_fill_rounded_rect(ren, dr, radius, base);
 
-    /* Subtle top vertical sheen & horizontal glass highlight */
-    int inset = radius / 3;
-    if (inset < 4) inset = 4;
-    if (dr.w > inset * 2 + 4) {
-        SDL_Rect sheen_r = { dr.x + inset, dr.y + 1, dr.w - inset * 2, dr.h };
-        ui_fx_draw_top_sheen(ren, sheen_r, 56);
-    }
+    /* 3. Strictly-rounded top vertical sheen (zero corner/circle protrusion) */
+    fx_draw_rounded_top_sheen(ren, dr, radius, 62);
 
-    SDL_Texture *fg = fx_focus_grad_tex(ren);
-    if (fg && dr.w > inset * 2 + 4) {
-        SDL_SetTextureColorMod(fg, 255, 255, 255);
-        SDL_SetTextureAlphaMod(fg, 28);
-        SDL_Rect gd = { dr.x + inset, dr.y + 2, dr.w - inset * 2, dr.h / 2 };
-        SDL_RenderCopy(ren, fg, NULL, &gd);
-    }
-
-    /* Lighter-accent ~1.5px rim (rendered cleanly as 2px AA stroke) */
+    /* 4. Lighter-accent ~1.5px rim (rendered cleanly as 2px AA stroke) */
     SDL_Color rim = {
         clamp_u8((int)accent.r + 68),
         clamp_u8((int)accent.g + 68),
@@ -801,6 +834,27 @@ void ui_fx_draw_melt_ramp(SDL_Renderer *ren, SDL_Rect r, SDL_Color panel_col, in
     if (!*slot) return;
     SDL_SetTextureColorMod(*slot, panel_col.r, panel_col.g, panel_col.b);
     SDL_SetTextureAlphaMod(*slot, panel_col.a);
+    SDL_RenderCopy(ren, *slot, NULL, &r);
+}
+
+void ui_fx_draw_vscrim(SDL_Renderer *ren, SDL_Rect r, SDL_Color col, int top_to_bottom) {
+    if (!ren || r.w <= 1 || r.h <= 1 || col.a == 0) return;
+    fx_ensure(ren);
+    SDL_Texture **slot = top_to_bottom ? &g_fx.vscrim_tb : &g_fx.vscrim_bt;
+    if (!*slot) {
+        uint32_t px[128];
+        for (int i = 0; i < 128; i++) {
+            float t = (float)i / 127.0f;
+            float u = top_to_bottom ? (1.0f - t) : t;
+            float s = u * u * (3.0f - 2.0f * u);
+            uint8_t aa = clamp_u8((int)roundf(s * 255.0f));
+            px[i] = ((uint32_t)aa << 24) | 0x00FFFFFFu;
+        }
+        *slot = fx_make_tex(ren, px, 1, 128);
+    }
+    if (!*slot) return;
+    SDL_SetTextureColorMod(*slot, col.r, col.g, col.b);
+    SDL_SetTextureAlphaMod(*slot, col.a);
     SDL_RenderCopy(ren, *slot, NULL, &r);
 }
 

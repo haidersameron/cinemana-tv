@@ -101,6 +101,7 @@ typedef struct {
 
     const char *toast_msg;
     int show_toast;
+    uint32_t accent_rgb; /* dominant poster color 0xRRGGBB (0 -> #FF4B33 fallback) */
     int64_t now_ms;
 } PlayerUiModel;
 
