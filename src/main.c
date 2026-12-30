@@ -755,7 +755,7 @@ int main(int argc, char *argv[]) {
     /* Player Demand-Rendering delta trackers */
     uint64_t last_sub_hash = UINT64_MAX;
     int last_p_show_osd = -1, last_p_skip = -1, last_p_next = -1, last_p_state = -1;
-    int last_p_toast = 0, last_p_seek_acc = 0;
+    int last_p_toast = 0, last_p_seek_acc = 0, last_p_sec = -1;
 
     while (running) {
         int64_t now_ms = util_now_mono_ms();
@@ -2292,6 +2292,7 @@ int main(int argc, char *argv[]) {
             osd_until_ms = now_ms + PUI_OSD_TIMEOUT_MS;
             mode_player = 1;
             last_sub_hash = UINT64_MAX;
+            last_p_sec = -1;
             needs_redraw = 1;
 
             /* Safety Valve: shrink poster cache <= 144 & free frost_tex before uMS allocates 1080p/4K buffers */
@@ -2303,15 +2304,17 @@ int main(int argc, char *argv[]) {
         }
 
         /* 2. Console Mode Adaptive GPU Poster Uploads + Idle Prefetching */
-        int is_still = (!has_active_anim && (now_ms - last_input_ms) >= IDLE_PREFETCH_DELAY_MS);
-        int upload_budget = is_still ? 12 : 3;
-        if (poster_cache_upload_step(ren, upload_budget) > 0) {
-            needs_redraw = 1;
-        }
-        if (!mode_player && is_still && (now_ms - last_idle_prefetch_ms) >= 350) {
-            last_idle_prefetch_ms = now_ms;
-            run_idle_prefetch(active_screen, home_stage_row, home_col, &nav,
-                              col_scroll_y, search_scroll_y, now_ms);
+        if (!g_app_background) {
+            int is_still = (!has_active_anim && (now_ms - last_input_ms) >= IDLE_PREFETCH_DELAY_MS);
+            int upload_budget = is_still ? 12 : 3;
+            if (poster_cache_upload_step(ren, upload_budget) > 0) {
+                needs_redraw = 1;
+            }
+            if (!mode_player && is_still && (now_ms - last_idle_prefetch_ms) >= 350) {
+                last_idle_prefetch_ms = now_ms;
+                run_idle_prefetch(active_screen, home_stage_row, home_col, &nav,
+                                  col_scroll_y, search_scroll_y, now_ms);
+            }
         }
 
         /* 2b. Handle arrived stream URLs & subtitles in player mode */
@@ -2547,8 +2550,11 @@ int main(int argc, char *argv[]) {
 
             /* Player Demand Rendering: when OSD is hidden & playing smoothly, only redraw when cue/state changes! */
             int hud_tick = (g_show_hud && (now_ms - last_hud_draw_ms >= 500));
-            has_active_anim = (show_osd || p_spinner || ren_show_next_ep);
+            int cur_p_sec = (int)vst.current_sec;
+            int osd_sec_tick = ((show_osd || ren_show_next_ep) && vst.playing && cur_p_sec != last_p_sec);
+            has_active_anim = p_spinner;
             int must_draw_player = (needs_redraw || has_active_anim || smoke_frames > 0 || hud_tick ||
+                                    osd_sec_tick ||
                                     sub_hash != last_sub_hash || show_osd != last_p_show_osd ||
                                     ren_show_skip_intro != last_p_skip || ren_show_next_ep != last_p_next ||
                                     (int)vst.state != last_p_state || show_toast != last_p_toast ||
@@ -2563,6 +2569,7 @@ int main(int argc, char *argv[]) {
             last_p_state = (int)vst.state;
             last_p_toast = show_toast;
             last_p_seek_acc = show_seek_acc;
+            last_p_sec = cur_p_sec;
             if (hud_tick) last_hud_draw_ms = now_ms;
             needs_redraw = 0;
 
@@ -2843,34 +2850,7 @@ int main(int argc, char *argv[]) {
             }
             pthread_mutex_unlock(&g_data.lock);
 
-            /* Bind posters OUTSIDE g_data.lock using O(1) poster_cache hash table */
-            poster_cache_next_frame();
-            if (active_screen == HUI_SCREEN_HOME) {
-                for (int b = 0; b < home_bind_n; b++) {
-                    bind_viewbuf_posters(home_bind[b].vb, home_bind[b].vlo, home_bind[b].vhi,
-                                         home_bind[b].foc, home_bind[b].prio, now_ms);
-                }
-            } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
-                bind_viewbuf_posters(&cv_grid.vb, grid_vlo, grid_vhi, col_sel, 2, now_ms);
-            } else if (active_screen == HUI_SCREEN_SEARCH) {
-                bind_viewbuf_posters(&cv_search.vb, srch_vlo, srch_vhi, search_sel_idx, 2, now_ms);
-            } else if (active_screen == HUI_SCREEN_SERIES_DETAIL) {
-                SDL_Texture *stex = NULL, *sfrost = NULL;
-                uint32_t sacc = 0;
-                Uint8 salpha = 255;
-                poster_cache_get_or_queue(sd_series_snap.poster_url, 3, now_ms, &stex, &sfrost, &sacc, &salpha);
-                hm.sd_series = (HuiCardView){
-                    .id = sd_series_snap.id, .title = sd_series_snap.title,
-                    .year = sd_series_snap.year, .stars = sd_series_snap.stars, .kind = sd_series_snap.kind,
-                    .tex = stex, .frost_tex = sfrost, .accent_rgb = sacc, .tex_alpha = salpha
-                };
-                bind_viewbuf_posters(&cv_sd_recs.vb, rec_vlo, rec_vhi, sd_rec_sel, 2, now_ms);
-            }
-
-            /* Tick screen tweens / smooth scrolls and record whether animations remain active */
-            uint32_t target_accent = 0;
-            float k22 = 1.0f - powf(0.78f, dt * 60.0f);
-            float k24 = 1.0f - powf(0.76f, dt * 60.0f);
+            /* Tick Home clamping & tweens BEFORE binding posters to remove 1-frame lag */
             if (active_screen == HUI_SCREEN_HOME) {
                 if (hm.home_row_count > 0) {
                     if (home_stage_row < 0) home_stage_row = 0;
@@ -2902,6 +2882,41 @@ int main(int argc, char *argv[]) {
                     hm.home_row_fc[ri] = home_fc[ri].v;
                     hm.home_row_scroll[ri] = home_sx[ri].v;
                 }
+            }
+
+            /* Bind posters OUTSIDE g_data.lock using O(1) poster_cache hash table */
+            poster_cache_next_frame();
+            if (active_screen == HUI_SCREEN_HOME) {
+                for (int b = 0; b < home_bind_n; b++) {
+                    int vlo = home_bind[b].vlo, vhi = home_bind[b].vhi;
+                    calc_home_row_vis_range(b >= home_stage_row - 1 && b <= home_stage_row + 2,
+                                            b == home_stage_row, home_sx[b].v, home_col[b],
+                                            home_bind[b].vb->count, &vlo, &vhi);
+                    bind_viewbuf_posters(home_bind[b].vb, vlo, vhi,
+                                         home_bind[b].foc, home_bind[b].prio, now_ms);
+                }
+            } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
+                bind_viewbuf_posters(&cv_grid.vb, grid_vlo, grid_vhi, col_sel, 2, now_ms);
+            } else if (active_screen == HUI_SCREEN_SEARCH) {
+                bind_viewbuf_posters(&cv_search.vb, srch_vlo, srch_vhi, search_sel_idx, 2, now_ms);
+            } else if (active_screen == HUI_SCREEN_SERIES_DETAIL) {
+                SDL_Texture *stex = NULL, *sfrost = NULL;
+                uint32_t sacc = 0;
+                Uint8 salpha = 255;
+                poster_cache_get_or_queue(sd_series_snap.poster_url, 3, now_ms, &stex, &sfrost, &sacc, &salpha);
+                hm.sd_series = (HuiCardView){
+                    .id = sd_series_snap.id, .title = sd_series_snap.title,
+                    .year = sd_series_snap.year, .stars = sd_series_snap.stars, .kind = sd_series_snap.kind,
+                    .tex = stex, .frost_tex = sfrost, .accent_rgb = sacc, .tex_alpha = salpha
+                };
+                bind_viewbuf_posters(&cv_sd_recs.vb, rec_vlo, rec_vhi, sd_rec_sel, 2, now_ms);
+            }
+
+            /* Tick screen tweens / smooth scrolls and record whether animations remain active */
+            uint32_t target_accent = 0;
+            float k22 = 1.0f - powf(0.78f, dt * 60.0f);
+            float k24 = 1.0f - powf(0.76f, dt * 60.0f);
+            if (active_screen == HUI_SCREEN_HOME) {
 
                 int amb_r = (home_ptr_hold && home_ptr_row >= 0 && home_ptr_row < hm.home_row_count) ? home_ptr_row : home_stage_row;
                 int amb_c = (home_ptr_hold && home_ptr_row >= 0 && home_ptr_row < hm.home_row_count)

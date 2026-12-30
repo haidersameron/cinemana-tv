@@ -1109,7 +1109,7 @@ int poster_cache_upload_step(SDL_Renderer *ren, int max_uploads) {
         unsigned char *fpx = g_posters[best].frost_ready;
         int pw = g_posters[best].tex_w;
         int ph = g_posters[best].tex_h;
-        int want_frost = (!g_in_player_mode && fpx != NULL);
+        int want_frost = (fpx != NULL);
         g_posters[best].rgba_ready = NULL;
         g_posters[best].frost_ready = NULL;
         slot_set_state_locked(&g_posters[best], 4);

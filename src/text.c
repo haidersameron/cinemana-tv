@@ -481,7 +481,7 @@ static int text_draw_internal(TextEngine *te, const char *utf8, int x, int y_or_
     if (found >= 0) {
         entry = &te->cache[found];
     } else {
-        char visual[640];
+        char visual[1024];
         arabic_shape_line_utf8(key_str, visual, sizeof(visual));
         if (!visual[0]) return 0;
 

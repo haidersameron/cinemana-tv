@@ -51,7 +51,15 @@ static char *serialize_entries(const ProgressEntry *entries, int count) {
 static void *progress_writer_loop(void *arg) {
     (void)arg;
     ProgressEntry *snap = (ProgressEntry *)malloc(sizeof(ProgressEntry) * MAX_PROGRESS_ENTRIES);
-    if (!snap) return NULL;
+    if (!snap) {
+        pthread_detach(pthread_self());
+        pthread_mutex_lock(&g_prog_lock);
+        g_prog_thread_started = 0;
+        g_prog_dirty = 0;
+        pthread_cond_broadcast(&g_prog_flushed_cond);
+        pthread_mutex_unlock(&g_prog_lock);
+        return NULL;
+    }
 
     for (;;) {
         int snap_count = 0;
@@ -106,7 +114,7 @@ static void ensure_writer_started_locked(void) {
 }
 
 static void schedule_persist_locked(void) {
-    g_prog_gen++;
+    __atomic_fetch_add(&g_prog_gen, 1u, __ATOMIC_RELEASE);
     if (!g_store_path[0]) return;
     ensure_writer_started_locked();
     if (g_prog_thread_started) {
@@ -165,7 +173,7 @@ void progress_init(const char *custom_path) {
     ensure_writer_started_locked();
 
     g_entry_count = 0;
-    g_prog_gen++;
+    __atomic_fetch_add(&g_prog_gen, 1u, __ATOMIC_RELEASE);
     util_pick_config_path(custom_path, "cinemana-native-progress.json",
                           g_store_path, sizeof(g_store_path));
 
