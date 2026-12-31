@@ -19,6 +19,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -67,3 +69,14 @@ jobs:
         with:
           name: cinemana-native-ipk
           path: dist/*.ipk
+
+      - name: Attach IPK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          IPK="dist/Cinemana-C-${VER}_arm.ipk"
+          cp dist/*.ipk "$IPK" 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" "$IPK" --clobber || \
+          gh release create "$GITHUB_REF_NAME" "$IPK" --title "Cinemana C ${VER}" --notes "Release ${GITHUB_REF_NAME}"
