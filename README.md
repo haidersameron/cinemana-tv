@@ -12,14 +12,15 @@ https://haidersameron.github.io/cinemana-tv/apps.json
 
 - **معرّف التطبيق (App ID):** `com.cinemana.c`
 - **الاسم على التلفزيون:** `Cinemana C`
-- **التحميل المباشر (GitHub Pages):** https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.2.2_arm.ipk
-- **التحميل المباشر (GitHub Raw):** https://github.com/haidersameron/cinemana-tv/raw/main/releases/Cinemana-C-1.2.2_arm.ipk
+- **التحميل المباشر (GitHub Pages):** https://haidersameron.github.io/cinemana-tv/Cinemana-C-1.2.3_arm.ipk
+- **التحميل المباشر (GitHub Raw):** https://github.com/haidersameron/cinemana-tv/raw/main/releases/Cinemana-C-1.2.3_arm.ipk
 
 ## الإصدارات (Releases)
 
 | الإصدار | الملف | أبرز المميزات |
 | :--- | :--- | :--- |
-| **Cinemana C 1.2.2** (الأحدث) | [`Cinemana-C-1.2.2_arm.ipk`](releases/Cinemana-C-1.2.2_arm.ipk) | إصلاح تجمّد الماوس والعجلة مع لوحة مفاتيح البحث (IME)، ترقية حدة النصوص والحواف والزوايا والكبسولات (دعم 4K/HiDPI مع إبقاء البوسترات كما هي)، وإزالة معلومات المطور ومزامنة الترجمة من المشغّل. |
+| **Cinemana C 1.2.3** (الأحدث) | [`Cinemana-C-1.2.3_arm.ipk`](releases/Cinemana-C-1.2.3_arm.ipk) | إصلاح اختفاء مؤشر الماجك ريموت أثناء الكتابة على لوحة مفاتيح البحث في webOS. |
+| **Cinemana C 1.2.2** | [`Cinemana-C-1.2.2_arm.ipk`](releases/Cinemana-C-1.2.2_arm.ipk) | إصلاح تجمّد الماوس والعجلة مع لوحة مفاتيح البحث (IME)، ترقية حدة النصوص والحواف والزوايا والكبسولات (دعم 4K/HiDPI مع إبقاء البوسترات كما هي)، وإزالة معلومات المطور ومزامنة الترجمة من المشغّل. |
 | **Cinemana C 1.2.1** | [`Cinemana-C-1.2.1_arm.ipk`](releases/Cinemana-C-1.2.1_arm.ipk) | إصلاحات طفيفة مستهدفة: منع فقدان `frost_tex` عند رفع البوسترات أثناء وضع المشغّل، منع جمود `wait_flush_locked` عند فشل حجز الذاكرة في `progress.c` مع تحديث ذري لـ `g_prog_gen`، توسيع مخزن تشكيل النص العربي البصري إلى `1024` بايت، إيقاف رفع البوسترات والجلب المسبق في الخلفية، تحسين الرسم عند الحاجة في المشغّل عند الإيقاف المؤقت، وإزالة تأخير إطار واحد عند ربط بوسترات الرئيسية. |
 | **Cinemana C 1.2.0** | [`Cinemana-C-1.2.0_arm.ipk`](releases/Cinemana-C-1.2.0_arm.ipk) | وضع الكونسول (Console Mode): تجميع رسم اللمعة والظل والـ Scrim (خفض كبير في Draw Calls)، زوايا البوسترات مخبوزة مسبقاً، كاش قرص `.cimg` جاهز، كاش بوسترات هاش 512 خانة، إقلاع تدريجي متوازٍ للرئيسية، كتابة التقدم غير متزامنة (بلا `fsync` على الخيط الرئيسي)، رسم عند الحاجة (Demand Rendering) مع جلب مسبق وقت السكون، صمام أمان للذاكرة أثناء الفيديو، وتقسيم `main.c` إلى وحدات (`util`, `poster_cache`, `api`, `app_state.h`). |
 | **Cinemana C 1.1.2** | [`Cinemana-C-1.1.2_arm.ipk`](releases/Cinemana-C-1.1.2_arm.ipk) | إصلاح ظهور البوسترات الناقصة في صفوف الرئيسية وبانر «أحدث الأعمال»: حساب نطاق الرؤية المعتمد على `scroll_x` (`calc_home_row_vis_range`) لعدم تخطي البطاقات `0..3` على اليمين عند نقل المؤشر، توسيع استخراج مفاتيح البانر/البوستر (21 مفتاحاً مباشراً والكائنات المتداخلة) مع تطبيع الروابط النسبية (`//` و`/`), دعم فك تشفير `WebP` وقت التشغيل عبر `dlopen(libwebp)` ورفع حد التحميل إلى `5 MB` والكاش القرصي إلى `1536 KB` مع تسجيل أول 5 إخفاقات، ملء بوسترات «أحدث الأعمال» الناقصة من المجموعات و`allVideoInfo`، واقتصاص `cover` مركزي لمنع انضغاط البانرات العرضية أفقياً. |
