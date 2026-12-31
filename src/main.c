@@ -778,7 +778,7 @@ int main(int argc, char *argv[]) {
         }
 
         /* Auto-hide TV pointer after 5s stillness */
-        int btn_held = (player_timeline_dragging || ((SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK) != 0));
+        int btn_held = (player_timeline_dragging || search_ime_active || ((SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK) != 0));
         int prev_ptr_act = ptr_ctrl.active;
         ui_ptr_tick(&ptr_ctrl, now_ms, btn_held);
         cursor_visible = ptr_ctrl.active;
@@ -904,7 +904,7 @@ int main(int argc, char *argv[]) {
                                                 ev.window.event == SDL_WINDOWEVENT_RESTORED ||
                                                 ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED))) {
                 if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED &&
-                    search_ime_active && !SDL_IsTextInputActive()) {
+                    search_ime_active) {
                     search_ime_active = 0;
                     search_editing[0] = '\0';
                     needs_redraw = 1;
@@ -926,6 +926,8 @@ int main(int argc, char *argv[]) {
             }
 
             if (ev.type == SDL_TEXTINPUT && !mode_player && active_screen == HUI_SCREEN_SEARCH) {
+                ptr_ctrl.last_motion_ms = now_ms;
+                search_ime_active = 1;
                 size_t cur_len = strlen(search_query), add_len = strlen(ev.text.text);
                 if (cur_len + add_len + 1 < sizeof(search_query)) {
                     memcpy(search_query + cur_len, ev.text.text, add_len + 1);
@@ -940,6 +942,8 @@ int main(int argc, char *argv[]) {
                 continue;
             }
             if (ev.type == SDL_TEXTEDITING && !mode_player && active_screen == HUI_SCREEN_SEARCH) {
+                ptr_ctrl.last_motion_ms = now_ms;
+                search_ime_active = 1;
                 snprintf(search_editing, sizeof(search_editing), "%s", ev.edit.text);
                 last_input_ms = now_ms;
                 needs_redraw = 1;
@@ -1140,6 +1144,8 @@ int main(int argc, char *argv[]) {
                     have_ev = SDL_PollEvent(&ev);
                     continue;
                 }
+                ptr_ctrl.anchor_armed = 0;
+                ptr_ctrl.anchor_set = 0;
                 g_last_input_us = util_now_mono_us();
                 g_input_pending = 1;
                 last_input_ms = now_ms;
@@ -1354,9 +1360,12 @@ int main(int argc, char *argv[]) {
                         if (util_pt_in(ev.button.x, ev.button.y, hui_search_input_rect())) {
                             search_zone = 0; search_sub_col = 0;
                             SDL_Rect ir = hui_search_input_rect();
+                            SDL_StopTextInput();
                             SDL_SetTextInputRect(&ir);
-                            if (!SDL_IsTextInputActive()) SDL_StartTextInput();
+                            SDL_StartTextInput();
                             search_ime_active = 1;
+                            ptr_ctrl.anchor_armed = 0;
+                            ptr_ctrl.anchor_set = 0;
                         } else if (util_pt_in(ev.button.x, ev.button.y, hui_search_clear_rect())) {
                             if (search_ime_active) {
                                 SDL_StopTextInput();
@@ -1735,7 +1744,9 @@ int main(int argc, char *argv[]) {
                             if (search_zone == 0) {
                                 if (search_sub_col == 0) {
                                     SDL_Rect ir = hui_search_input_rect();
-                                    SDL_SetTextInputRect(&ir); SDL_StartTextInput(); search_ime_active = 1;
+                                    SDL_StopTextInput(); SDL_SetTextInputRect(&ir); SDL_StartTextInput();
+                                    search_ime_active = 1;
+                                    ptr_ctrl.anchor_armed = 0; ptr_ctrl.anchor_set = 0;
                                 } else {
                                     search_query[0] = '\0'; search_editing[0] = '\0'; search_debounce_ms = 0;
                                     api_trigger_search_page("", search_filter, 1);

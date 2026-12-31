@@ -1299,29 +1299,8 @@ void ui_fx_draw_icon(SDL_Renderer *ren, UiIconId id, int cx, int cy, int size, S
 /* ============================================================================
  * 1D) Magic Remote Pointer & LG webOS Hardware Cursor Visibility Controller
  * ============================================================================ */
-#ifndef CINEMANA_HOST_TEST
-typedef SDL_bool (*WebOSCursorVisFn)(SDL_bool visible);
-
-static int g_webos_vis_checked = 0;
-static WebOSCursorVisFn g_webos_vis_fn = NULL;
-#endif
-
 void ui_ptr_set_tv_visible(int on) {
-#ifndef CINEMANA_HOST_TEST
-    if (!g_webos_vis_checked) {
-        g_webos_vis_checked = 1;
-        void *handle = dlopen(NULL, RTLD_NOW);
-        if (handle) {
-            void *sym = dlsym(handle, "SDL_webOSCursorVisibility");
-            memcpy(&g_webos_vis_fn, &sym, sizeof(g_webos_vis_fn));
-        }
-    }
-    if (g_webos_vis_fn) {
-        g_webos_vis_fn(on ? SDL_TRUE : SDL_FALSE);
-    }
-#else
     (void)on;
-#endif
 }
 
 void ui_ptr_init(UiPtr *p) {

@@ -1,6 +1,6 @@
 {
   "id": "com.cinemana.c",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "vendor": "Cinemana TV",
   "type": "native",
   "main": "cinemana-native",
