@@ -49,8 +49,8 @@ typedef struct {
     int count;
     int show_progress;
     int has_more;            /* 1 -> renders focusable "عرض الكل" / "عرض المزيد" card at index count */
-    int has_sort;            /* 1 -> renders focusable "الترتيب" glass action card after has_more */
-    const char *sort_label;  /* short Arabic sort label shown on Sort action card */
+    int has_sort;            /* 1 -> merged tile at index count reveals View All + Sort when expanded */
+    const char *sort_label;  /* short Arabic sort label shown on expanded merged tile */
     int row_loading;         /* 1 -> renders translucent glass skeleton cards while row fetches */
 } HuiRowView;
 
@@ -96,6 +96,7 @@ typedef struct {
     int home_ptr_hold;        /* 1 when Magic Remote hovers a compact row without jumping */
     int home_ptr_row;         /* hovered compact row */
     int home_ptr_col;         /* hovered compact column */
+    int home_action_sub;      /* merged category tile sub-focus: 0=View All, 1=Sort */
     int home_col[HUI_MAX_HOME_ROWS];
     float home_row_uk[HUI_MAX_HOME_ROWS];     /* 0..1 row open factor */
     float home_row_fc[HUI_MAX_HOME_ROWS];     /* floating column index */
@@ -213,6 +214,8 @@ int hui_hit_test_topbar_brand(int mx, int my);
 
 /* Unfold Home / Movies / Series Screen geometry & hit-testing */
 SDL_Rect hui_unfold_card_rect(const HuiModel *m, int row, int col);
+SDL_Rect hui_unfold_merged_viewall_rect(SDL_Rect unit_r);
+SDL_Rect hui_unfold_merged_sort_rect(SDL_Rect unit_r);
 int hui_unfold_carry_col(const HuiModel *m, int from_row, int from_col, int to_row);
 float hui_unfold_target_row_scroll_x(int col, int count, int is_stage);
 int hui_hit_test_home_row_card(const HuiModel *m, int mx, int my, int *out_row, int *out_col);

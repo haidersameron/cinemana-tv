@@ -318,6 +318,7 @@ typedef struct {
     int ptr_hold;
     int ptr_row;
     int ptr_col;
+    int action_sub; /* merged category tile sub-focus: 0=View All, 1=Sort */
     int col[MAX_BROWSE_CATS];
     UiTween uk[MAX_BROWSE_CATS];
     UiTween fc[MAX_BROWSE_CATS];
@@ -1314,9 +1315,19 @@ int main(int argc, char *argv[]) {
                             int hr = 0, hc = 0;
                             if (hui_hit_test_home_row_card(&hui_hit, ev.motion.x, ev.motion.y, &hr, &hc)) {
                                 SDL_Rect hcr = hui_unfold_card_rect(&hui_hit, hr, hc);
-                                if (ui_ptr_check_settle(&ptr_ctrl, (active_screen == HUI_SCREEN_SERIES ? 200000 : 100000) + hr * 1024 + hc, hcr.x, hcr.y, now_ms)) {
-                                    if (hr == bui->stage_row) { bui->ptr_hold = 0; bui->col[hr] = hc; }
-                                    else { bui->ptr_hold = 1; bui->ptr_row = hr; bui->ptr_col = hc; }
+                                if (hr == bui->stage_row && hc == bui->col[hr] &&
+                                    hr >= 0 && hr < nav.browse_rows &&
+                                    nav.browse_has_sort[hr] && hc == nav.browse_rmeta[hr].count) {
+                                    bui->ptr_hold = 0;
+                                    if (util_pt_in(ev.motion.x, ev.motion.y, hui_unfold_merged_sort_rect(hcr)))
+                                        bui->action_sub = 1;
+                                    else if (util_pt_in(ev.motion.x, ev.motion.y, hui_unfold_merged_viewall_rect(hcr)))
+                                        bui->action_sub = 0;
+                                } else if (ui_ptr_check_settle(&ptr_ctrl, (active_screen == HUI_SCREEN_SERIES ? 200000 : 100000) + hr * 1024 + hc, hcr.x, hcr.y, now_ms)) {
+                                    if (hr == bui->stage_row) {
+                                        if (bui->col[hr] != hc) bui->action_sub = 0;
+                                        bui->ptr_hold = 0; bui->col[hr] = hc;
+                                    } else { bui->ptr_hold = 1; bui->ptr_row = hr; bui->ptr_col = hc; }
                                 }
                             }
                         } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
@@ -1392,6 +1403,7 @@ int main(int argc, char *argv[]) {
                         if (next_row != bui->stage_row) {
                             bui->col[next_row] = hui_unfold_carry_col(&hui_hit, bui->stage_row, bui->col[bui->stage_row], next_row);
                             bui->stage_row = next_row;
+                            bui->action_sub = 0;
                         }
                     } else if (active_screen == HUI_SCREEN_SEARCH) {
                         if (search_ime_active) {
@@ -1592,22 +1604,28 @@ int main(int argc, char *argv[]) {
                         int hr = 0, hc = 0;
                         if (hui_hit_test_home_row_card(&hui_hit, ev.button.x, ev.button.y, &hr, &hc) &&
                             hr >= 0 && hr < nav.browse_rows) {
+                            const HomeRowMeta *rm = &nav.browse_rmeta[hr];
+                            int ci = rm->group_idx;
+                            int more_idx = (rm->has_more || nav.browse_has_sort[hr]) ? rm->count : -1;
+                            SDL_Rect click_r = hui_unfold_card_rect(&hui_hit, hr, hc);
+                            SDL_Rect sort_btn = hui_unfold_merged_sort_rect(click_r);
+                            int clicked_sort = (hr == bui->stage_row && hc == more_idx &&
+                                                nav.browse_has_sort[hr] && sort_btn.w > 0 &&
+                                                util_pt_in(ev.button.x, ev.button.y, sort_btn));
                             bui->stage_row = hr;
                             bui->col[hr] = hc;
                             bui->ptr_hold = 0;
-                            const HomeRowMeta *rm = &nav.browse_rmeta[hr];
-                            int ci = rm->group_idx;
-                            int more_idx = rm->has_more ? rm->count : -1;
-                            int sort_idx = nav.browse_has_sort[hr] ? (rm->count + (rm->has_more ? 1 : 0)) : -1;
-                            if (hc == sort_idx && ci >= 0) {
+                            if (clicked_sort && ci >= 0) {
+                                bui->action_sub = 1;
                                 sort_dd_open = 1;
                                 sort_dd_context = 1;
                                 sort_dd_video_kind = vk;
                                 sort_dd_row_idx = ci;
                                 sort_dd_active = nav.browse_sort[hr];
                                 sort_dd_sel = (int)nav.browse_sort[hr];
-                                sort_dd_anchor = hui_unfold_card_rect(&hui_hit, hr, hc);
+                                sort_dd_anchor = sort_btn;
                             } else {
+                                bui->action_sub = 0;
                                 pthread_mutex_lock(&g_data.lock);
                                 const BrowseTabData *tab = (vk == 2) ? &g_data.series_tab : &g_data.movies_tab;
                                 if (ci >= 0 && ci < tab->row_count) {
@@ -2020,22 +2038,27 @@ int main(int argc, char *argv[]) {
                             if (bui->ptr_row >= 0 && bui->ptr_row < nav.browse_rows) {
                                 bui->stage_row = bui->ptr_row;
                                 bui->col[bui->stage_row] = bui->ptr_col;
+                                bui->action_sub = 0;
                             }
                             bui->ptr_hold = 0;
                         }
                         int cur_rc = (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows)
                             ? (nav.browse_rmeta[bui->stage_row].count +
-                               nav.browse_rmeta[bui->stage_row].has_more +
-                               nav.browse_has_sort[bui->stage_row]) : 0;
+                               ((nav.browse_rmeta[bui->stage_row].has_more || nav.browse_has_sort[bui->stage_row]) ? 1 : 0)) : 0;
+                        int on_merged = (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows &&
+                                         nav.browse_has_sort[bui->stage_row] &&
+                                         bui->col[bui->stage_row] == nav.browse_rmeta[bui->stage_row].count);
                         if (is_back) {
-                            bui->ptr_hold = 0; sidebar_focused = 1; sidebar_sel = tb_idx;
+                            bui->ptr_hold = 0; bui->action_sub = 0; sidebar_focused = 1; sidebar_sel = tb_idx;
                             ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(tb_idx, 0.0f).x);
                         } else if (kc == SDLK_UP) {
                             if (bui->stage_row > 0) {
                                 int nr = bui->stage_row - 1;
                                 bui->col[nr] = hui_unfold_carry_col(&hui_hit, bui->stage_row, bui->col[bui->stage_row], nr);
                                 bui->stage_row = nr;
+                                bui->action_sub = 0;
                             } else {
+                                bui->action_sub = 0;
                                 sidebar_focused = 1; sidebar_sel = tb_idx;
                                 ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(tb_idx, 0.0f).x);
                             }
@@ -2044,33 +2067,42 @@ int main(int argc, char *argv[]) {
                                 int nr = bui->stage_row + 1;
                                 bui->col[nr] = hui_unfold_carry_col(&hui_hit, bui->stage_row, bui->col[bui->stage_row], nr);
                                 bui->stage_row = nr;
+                                bui->action_sub = 0;
                             } else ui_nudge_trigger(&bui->nudge, 0.0f, 1.0f);
                         } else if (kc == SDLK_LEFT) {
-                            if (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows && bui->col[bui->stage_row] + 1 < cur_rc)
+                            if (on_merged && bui->action_sub == 0) {
+                                bui->action_sub = 1;
+                            } else if (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows && bui->col[bui->stage_row] + 1 < cur_rc) {
                                 bui->col[bui->stage_row]++;
-                            else ui_nudge_trigger(&bui->nudge, -1.0f, 0.0f);
+                                bui->action_sub = 0;
+                            } else ui_nudge_trigger(&bui->nudge, -1.0f, 0.0f);
                         } else if (kc == SDLK_RIGHT) {
-                            if (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows && bui->col[bui->stage_row] > 0)
+                            if (on_merged && bui->action_sub == 1) {
+                                bui->action_sub = 0;
+                            } else if (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows && bui->col[bui->stage_row] > 0) {
                                 bui->col[bui->stage_row]--;
-                            else ui_nudge_trigger(&bui->nudge, 1.0f, 0.0f);
+                                bui->action_sub = 0;
+                            } else ui_nudge_trigger(&bui->nudge, 1.0f, 0.0f);
                         } else if (is_ok_key(sc, kc) || (int)kc == 415) {
-                            int act_r = bui->ptr_hold ? bui->ptr_row : bui->stage_row;
-                            int act_c = bui->ptr_hold ? bui->ptr_col
+                            int was_ptr = bui->ptr_hold;
+                            int act_r = was_ptr ? bui->ptr_row : bui->stage_row;
+                            int act_c = was_ptr ? bui->ptr_col
                                 : ((act_r >= 0 && act_r < MAX_BROWSE_CATS) ? bui->col[act_r] : 0);
                             bui->ptr_hold = 0;
                             if (act_r >= 0 && act_r < nav.browse_rows) {
                                 const HomeRowMeta *rm = &nav.browse_rmeta[act_r];
                                 int ci = rm->group_idx;
-                                int more_idx = rm->has_more ? rm->count : -1;
-                                int sort_idx = nav.browse_has_sort[act_r] ? (rm->count + (rm->has_more ? 1 : 0)) : -1;
-                                if (act_c == sort_idx && ci >= 0) {
+                                int more_idx = (rm->has_more || nav.browse_has_sort[act_r]) ? rm->count : -1;
+                                if (act_c == more_idx && nav.browse_has_sort[act_r] && !was_ptr && bui->action_sub == 1 && ci >= 0) {
                                     sort_dd_open = 1;
                                     sort_dd_context = 1;
                                     sort_dd_video_kind = vk;
                                     sort_dd_row_idx = ci;
                                     sort_dd_active = nav.browse_sort[act_r];
                                     sort_dd_sel = (int)nav.browse_sort[act_r];
-                                    sort_dd_anchor = hui_unfold_card_rect(&hui_hit, act_r, act_c);
+                                    SDL_Rect tile_r = hui_unfold_card_rect(&hui_hit, act_r, act_c);
+                                    SDL_Rect sbtn_r = hui_unfold_merged_sort_rect(tile_r);
+                                    sort_dd_anchor = (sbtn_r.w > 0 && sbtn_r.h > 0) ? sbtn_r : tile_r;
                                 } else {
                                     pthread_mutex_lock(&g_data.lock);
                                     const BrowseTabData *tab = (vk == 2) ? &g_data.series_tab : &g_data.movies_tab;
@@ -3466,7 +3498,7 @@ int main(int argc, char *argv[]) {
                 ui_nudge_offset(&bui->nudge, &hm.home_nudge_x, &hm.home_nudge_y);
 
                 for (int ri = 0; ri < hm.home_row_count && ri < HUI_MAX_HOME_ROWS; ri++) {
-                    int rc = hm.home_rows[ri].count + (hm.home_rows[ri].has_more ? 1 : 0) + (hm.home_rows[ri].has_sort ? 1 : 0);
+                    int rc = hm.home_rows[ri].count + ((hm.home_rows[ri].has_more || hm.home_rows[ri].has_sort) ? 1 : 0);
                     if (bui->col[ri] < 0) bui->col[ri] = 0;
                     if (rc > 0 && bui->col[ri] >= rc) bui->col[ri] = rc - 1;
                     int is_stage = (ri == bui->stage_row);
@@ -3481,8 +3513,20 @@ int main(int argc, char *argv[]) {
                     hm.home_row_fc[ri] = bui->fc[ri].v;
                     hm.home_row_scroll[ri] = bui->sx[ri].v;
                 }
+                if (hm.home_row_count > 0) {
+                    int sr = bui->stage_row;
+                    if (!hm.home_rows[sr].has_sort || bui->col[sr] != hm.home_rows[sr].count) {
+                        bui->action_sub = 0;
+                    }
+                    hm.home_action_sub = bui->action_sub;
+                } else {
+                    bui->action_sub = 0;
+                    hm.home_action_sub = 0;
+                }
                 if (sort_dd_open && sort_dd_context == 1 && hm.home_row_count > 0) {
-                    SDL_Rect live_a = hui_unfold_card_rect(&hm, bui->stage_row, bui->col[bui->stage_row]);
+                    SDL_Rect tile_a = hui_unfold_card_rect(&hm, bui->stage_row, bui->col[bui->stage_row]);
+                    SDL_Rect live_a = hui_unfold_merged_sort_rect(tile_a);
+                    if (live_a.w <= 0 || live_a.h <= 0) live_a = tile_a;
                     if (live_a.w > 0 && live_a.h > 0) sort_dd_anchor = live_a;
                 }
             }

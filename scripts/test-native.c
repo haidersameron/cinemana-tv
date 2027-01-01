@@ -257,16 +257,18 @@ static void test_continue_watching_and_fuzzy_search(void) {
     SDL_Rect r_set    = hui_sidebar_item_rect(4, 0.0f);
     SDL_Rect r_brand  = hui_topbar_brand_rect();
     SDL_Rect r_center = hui_topbar_center_rect();
-    assert(r_center.w == 632);
-    assert(r_home.x == r_brand.x && r_home.y == r_brand.y && r_home.w == r_brand.w);
+    assert(r_center.w == 756);
+    assert(r_home.x == r_brand.x && r_home.y == r_brand.y && r_home.w == r_brand.w && r_home.w == 224);
+    assert(r_movies.w == 240 && r_series.w == 240 && r_srch.w == 240);
     /* RTL order: Brand/Home (right) > Movies > Series > Search > Settings (left) */
     assert(r_home.x > r_movies.x && r_movies.x > r_series.x && r_series.x > r_srch.x && r_srch.x > r_set.x);
-    assert(r_set.x == 48 && r_set.w == 68 && r_set.h == 68);
+    assert(r_set.x == 48 && r_set.y == 16 && r_set.w == r_brand.w && r_set.h == r_brand.h);
     assert(hui_hit_test_sidebar(r_home.x + 20,   r_home.y + 20,   0.0f) == 0); /* Brand/Home */
     assert(hui_hit_test_sidebar(r_movies.x + 20, r_movies.y + 20, 0.0f) == 1); /* Movies */
     assert(hui_hit_test_sidebar(r_series.x + 20, r_series.y + 20, 0.0f) == 2); /* Series */
     assert(hui_hit_test_sidebar(r_srch.x + 20,   r_srch.y + 20,   0.0f) == 3); /* Search */
     assert(hui_hit_test_sidebar(r_set.x + 20,    r_set.y + 20,    0.0f) == 4); /* Settings */
+    assert(hui_hit_test_sidebar(r_set.x + r_set.w - 20, r_set.y + 20, 0.0f) == 4); /* Settings wide pill */
     assert(hui_hit_test_topbar_brand(r_brand.x + 20, r_brand.y + 20) == 1);
     assert(hui_search_filter_rect(0).h == 72);
     assert(hui_settings_row_rect(0).h == 80);
@@ -1629,7 +1631,7 @@ static void test_v130_categories_sort_and_rtl(void) {
     assert(hui_hit_test_sd_recs(&gm, 1700, 660) == 0);
     assert(hui_hit_test_sd_recs(&gm, 1450, 660) == 1);
 
-    /* 7. Unfold category row: View All (count) + Sort card (count + 1) to its left */
+    /* 7. Unfold category row: single merged View All + Sort tile at index count (no separate count + 1 slot) */
     HuiModel um;
     memset(&um, 0, sizeof(um));
     um.home_row_count = 1;
@@ -1641,13 +1643,22 @@ static void test_v130_categories_sort_and_rtl(void) {
     um.home_row_uk[0] = 1.0f;
     um.home_row_fc[0] = 0.0f;
     SDL_Rect r_more = hui_unfold_card_rect(&um, 0, 1);
-    SDL_Rect r_sort = hui_unfold_card_rect(&um, 0, 2);
-    assert(r_more.w > 0 && r_sort.w > 0 && r_sort.x < r_more.x);
+    SDL_Rect r_none = hui_unfold_card_rect(&um, 0, 2);
+    assert(r_more.w == UF_SW && r_more.h == UF_SH);
+    assert(r_none.w == 0 && r_none.h == 0);
     int hr = -1, hc = -1;
-    assert(hui_hit_test_home_row_card(&um, r_sort.x + 20, r_sort.y + 40, &hr, &hc) == 1);
-    assert(hr == 0 && hc == 2);
+    assert(hui_hit_test_home_row_card(&um, r_more.x + 20, r_more.y + 40, &hr, &hc) == 1);
+    assert(hr == 0 && hc == 1);
+    /* Expanded merged tile exposes distinct RTL View All (right) & Sort (left) button rects */
+    um.home_row_fc[0] = 1.0f;
+    SDL_Rect r_exp = hui_unfold_card_rect(&um, 0, 1);
+    assert(r_exp.w == UF_UW && r_exp.h == UF_SH);
+    SDL_Rect b_all  = hui_unfold_merged_viewall_rect(r_exp);
+    SDL_Rect b_sort = hui_unfold_merged_sort_rect(r_exp);
+    assert(b_all.w > 0 && b_sort.w > 0 && b_sort.x + b_sort.w < b_all.x);
+    assert(b_sort.x >= r_exp.x && b_all.x + b_all.w <= r_exp.x + r_exp.w);
 
-    printf("  PASS: v1.3.0 categories, sortParam v5.3.3, Sort Dropdown safe bounds, Unfold sort card, and RTL grids\n");
+    printf("  PASS: v1.3.1 categories, sortParam v5.3.3, Sort Dropdown safe bounds, merged View All+Sort tile, and RTL grids\n");
 }
 
 int main(void) {
