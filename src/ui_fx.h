@@ -89,6 +89,9 @@ typedef enum {
     UI_ICON_QUALITY,
     UI_ICON_SUBTITLES,
     UI_ICON_CHECK,
+    UI_ICON_MOVIES,
+    UI_ICON_SERIES,
+    UI_ICON_SORT,
     UI_ICON_COUNT
 } UiIconId;
 

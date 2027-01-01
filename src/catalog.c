@@ -873,3 +873,107 @@ int nav_stack_pop(NavStack *ns, NavStackEntry *out) {
     if (out) *out = ns->entries[ns->depth];
     return 1;
 }
+
+const char *catalog_sort_param(CatalogSortMode mode) {
+    switch (mode) {
+        case SORT_ADDED_DESC:   return "desc";
+        case SORT_RELEASE_DESC: return "r_desc";
+        case SORT_RELEASE_ASC:  return "r_asc";
+        case SORT_STARS_DESC:   return "stars_desc";
+        case SORT_VIEWS_DESC:   return "views_desc";
+        case SORT_AR_TITLE_ASC: return "ar_title_asc";
+        case SORT_EN_TITLE_ASC: return "en_title_asc";
+        default:                return "desc";
+    }
+}
+
+const char *catalog_sort_label_ar(CatalogSortMode mode) {
+    switch (mode) {
+        case SORT_ADDED_DESC:   return "الأحدث إضافةً";
+        case SORT_RELEASE_DESC: return "الأحدث إصداراً";
+        case SORT_RELEASE_ASC:  return "الأقدم إصداراً";
+        case SORT_STARS_DESC:   return "الأعلى تقييماً";
+        case SORT_VIEWS_DESC:   return "الأكثر مشاهدة";
+        case SORT_AR_TITLE_ASC: return "الاسم (أ - ي)";
+        case SORT_EN_TITLE_ASC: return "الاسم (A - Z)";
+        default:                return "الأحدث إضافةً";
+    }
+}
+
+const char *catalog_sort_short_label_ar(CatalogSortMode mode) {
+    switch (mode) {
+        case SORT_ADDED_DESC:   return "الأحدث";
+        case SORT_RELEASE_DESC: return "الأحدث إصداراً";
+        case SORT_RELEASE_ASC:  return "الأقدم";
+        case SORT_STARS_DESC:   return "الأعلى تقييماً";
+        case SORT_VIEWS_DESC:   return "الأكثر مشاهدة";
+        case SORT_AR_TITLE_ASC: return "أ - ي";
+        case SORT_EN_TITLE_ASC: return "A - Z";
+        default:                return "الأحدث";
+    }
+}
+
+static int trim_copy_nonempty(const char *src, char *dst, size_t cap) {
+    if (!src || !dst || cap == 0) return 0;
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    size_t len = strlen(src);
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
+                       src[len - 1] == '\r' || src[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return 1;
+}
+
+int catalog_parse_categories(const cJSON *root, CatalogCategory *out, int max_out) {
+    if (!root || !out || max_out <= 0) return 0;
+    const cJSON *arr = cJSON_IsArray(root) ? root : cJSON_GetObjectItemCaseSensitive(root, "data");
+    if (!cJSON_IsArray(arr) && cJSON_IsObject(root)) {
+        arr = cJSON_GetObjectItemCaseSensitive(root, "categories");
+    }
+    if (!cJSON_IsArray(arr)) return 0;
+
+    int count = 0;
+    const cJSON *el = NULL;
+    cJSON_ArrayForEach(el, arr) {
+        if (count >= max_out) break;
+        if (!cJSON_IsObject(el)) continue;
+
+        char raw_id[32] = "";
+        util_json_copy_id(el, "nb", raw_id, sizeof(raw_id));
+        util_json_copy_id(el, "id", raw_id, sizeof(raw_id));
+
+        char id[32] = "";
+        if (!trim_copy_nonempty(raw_id, id, sizeof(id))) continue;
+
+        const char *t = util_json_str(el, "arTitle");
+        if (!t) t = util_json_str(el, "ar_title");
+        if (!t) t = util_json_str(el, "enTitle");
+        if (!t) t = util_json_str(el, "en_title");
+        if (!t) t = util_json_str(el, "title");
+
+        char title[128] = "";
+        if (!trim_copy_nonempty(t, title, sizeof(title))) continue;
+
+        int dup = 0;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(out[i].id, id) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        memset(&out[count], 0, sizeof(out[count]));
+        snprintf(out[count].id, sizeof(out[count].id), "%s", id);
+        snprintf(out[count].title, sizeof(out[count].title), "%s", title);
+        count++;
+    }
+    return count;
+}

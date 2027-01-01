@@ -97,8 +97,15 @@ void api_data_init(AppDataState *data) {
              "https://cinemana.shabakaty.cc/api/android/");
     catalog_list_init(&data->hero);
     catalog_list_init(&data->cw);
+    catalog_list_init(&data->newly_added);
     for (int gi = 0; gi < MAX_HOME_GROUPS; gi++) {
         catalog_list_init(&data->home_groups[gi].list);
+    }
+    data->movies_tab.video_kind = 1;
+    data->series_tab.video_kind = 2;
+    for (int ci = 0; ci < MAX_BROWSE_CATS; ci++) {
+        catalog_list_init(&data->movies_tab.rows[ci].list);
+        catalog_list_init(&data->series_tab.rows[ci].list);
     }
     catalog_list_init(&data->search_list);
     catalog_list_init(&data->series_detail.episodes);
@@ -111,8 +118,13 @@ void api_data_free(AppDataState *data) {
     pthread_mutex_lock(&data->lock);
     catalog_list_free(&data->hero);
     catalog_list_free(&data->cw);
+    catalog_list_free(&data->newly_added);
     for (int gi = 0; gi < MAX_HOME_GROUPS; gi++) {
         catalog_list_free(&data->home_groups[gi].list);
+    }
+    for (int ci = 0; ci < MAX_BROWSE_CATS; ci++) {
+        catalog_list_free(&data->movies_tab.rows[ci].list);
+        catalog_list_free(&data->series_tab.rows[ci].list);
     }
     catalog_list_free(&data->search_list);
     catalog_list_free(&data->series_detail.episodes);
@@ -513,19 +525,21 @@ static void backfill_hero_from_groups_locked(AppDataState *d) {
 }
 
 static void check_home_all_failed(unsigned seq) {
-    int both_empty_done = 0;
+    int all_empty_done = 0;
     pthread_mutex_lock(&g_data->lock);
     if (seq == g_data->home_seq && g_data->home_groups_done && g_data->home_banners_done &&
-        g_data->home_group_count == 0 && g_data->hero.count == 0) {
-        both_empty_done = 1;
+        g_data->home_newly_done && g_data->home_group_count == 0 &&
+        g_data->hero.count == 0 && g_data->newly_added.count == 0) {
+        all_empty_done = 1;
     }
     pthread_mutex_unlock(&g_data->lock);
 
-    if (!both_empty_done) return;
+    if (!all_empty_done) return;
     char diag_err[256] = "";
     probe_outage_diagnostics(diag_err, sizeof(diag_err));
     pthread_mutex_lock(&g_data->lock);
-    if (seq == g_data->home_seq && g_data->home_group_count == 0 && g_data->hero.count == 0) {
+    if (seq == g_data->home_seq && g_data->home_group_count == 0 &&
+        g_data->hero.count == 0 && g_data->newly_added.count == 0) {
         g_data->home_state = -1;
         snprintf(g_data->home_error, sizeof(g_data->home_error), "%s", diag_err);
         app_data_bump_version(g_data);
@@ -732,6 +746,37 @@ static void job_home_collections(void *arg) {
     for (int i = 0; i < MAX_COLLECTIONS; i++) catalog_collection_free(&cols[i]);
 }
 
+static void job_home_newly(void *arg) {
+    HomeJobReq *req = (HomeJobReq *)arg;
+    unsigned seq = req->seq;
+    free(req);
+    if (!api_pool_is_running()) return;
+
+    CatalogList newly;
+    catalog_list_init(&newly);
+    fetch_json_array_into_list("newlyVideosItems/level/0/offset/12/", 1, &newly, NULL, 0);
+    int got_newly = newly.count;
+
+    pthread_mutex_lock(&g_data->lock);
+    if (seq == g_data->home_seq) {
+        g_data->home_newly_done = 1;
+        catalog_list_free(&g_data->newly_added);
+        g_data->newly_added = newly;
+        memset(&newly, 0, sizeof(newly));
+        if (g_data->newly_added.count > 0) {
+            if (g_data->home_state != 1) {
+                g_data->home_state = 1;
+                g_data->grid_api_ms = (long)(util_now_mono_ms() - g_data->home_t0_ms);
+            }
+            app_data_bump_version(g_data);
+        }
+    }
+    pthread_mutex_unlock(&g_data->lock);
+
+    catalog_list_free(&newly);
+    if (got_newly == 0) check_home_all_failed(seq);
+}
+
 void api_trigger_home_load(void) {
     if (!g_data) return;
     pthread_mutex_lock(&g_data->lock);
@@ -742,6 +787,7 @@ void api_trigger_home_load(void) {
     g_data->home_groups_done = 0;
     g_data->home_banners_done = 0;
     g_data->home_cols_done = 0;
+    g_data->home_newly_done = 0;
     g_data->home_t0_ms = util_now_mono_ms();
     app_data_bump_version(g_data);
     pthread_mutex_unlock(&g_data->lock);
@@ -749,13 +795,210 @@ void api_trigger_home_load(void) {
     HomeJobReq *rg = (HomeJobReq *)malloc(sizeof(HomeJobReq));
     HomeJobReq *rb = (HomeJobReq *)malloc(sizeof(HomeJobReq));
     HomeJobReq *rc = (HomeJobReq *)malloc(sizeof(HomeJobReq));
+    HomeJobReq *rn = (HomeJobReq *)malloc(sizeof(HomeJobReq));
     if (rg) { rg->seq = seq; api_pool_submit(job_home_groups, rg); }
     if (rb) { rb->seq = seq; api_pool_submit(job_home_banners, rb); }
     if (rc) { rc->seq = seq; api_pool_submit(job_home_collections, rc); }
+    if (rn) { rn->seq = seq; api_pool_submit(job_home_newly, rn); }
 }
 
 /* ============================================================================
- * Infinite-Scroll Collection / Group / Staff Loader
+ * Movies & Series Category Rows Loader (GET categories + GET video/V/2)
+ * ============================================================================ */
+typedef struct {
+    unsigned seq;
+} CategoriesLoadReq;
+
+static void job_categories_load(void *arg) {
+    CategoriesLoadReq *req = (CategoriesLoadReq *)arg;
+    unsigned seq = req->seq;
+    free(req);
+    if (!api_pool_is_running()) return;
+
+    CatalogCategory cats[MAX_BROWSE_CATS];
+    memset(cats, 0, sizeof(cats));
+    int count = 0;
+    char err[256] = "";
+
+    HttpResponse res;
+    if (api_get_with_failover("categories", 7000, &res)) {
+        cJSON *root = cJSON_ParseWithLength((const char *)res.data, res.size);
+        http_response_free(&res);
+        if (root) {
+            count = catalog_parse_categories(root, cats, MAX_BROWSE_CATS);
+            cJSON_Delete(root);
+        }
+        if (count <= 0) {
+            snprintf(err, sizeof(err), "لم يتم العثور على تصنيفات متاحة من السيرفر");
+        }
+    } else {
+        snprintf(err, sizeof(err), "تعذر تحميل التصنيفات (%.90s)",
+                 res.error[0] ? res.error : "offline");
+        http_response_free(&res);
+    }
+
+    pthread_mutex_lock(&g_data->lock);
+    if (seq == g_data->cats_seq) {
+        g_data->cats_loading = 0;
+        if (count > 0) {
+            g_data->category_count = count;
+            for (int i = 0; i < count; i++) {
+                g_data->categories[i] = cats[i];
+            }
+
+            BrowseTabData *tabs[2] = { &g_data->movies_tab, &g_data->series_tab };
+            for (int ti = 0; ti < 2; ti++) {
+                BrowseTabData *tab = tabs[ti];
+                tab->video_kind = (ti == 0) ? 1 : 2;
+                tab->row_count = count;
+                for (int i = 0; i < MAX_BROWSE_CATS; i++) {
+                    catalog_list_free(&tab->rows[i].list);
+                    catalog_list_init(&tab->rows[i].list);
+                    tab->rows[i].loaded = 0;
+                    tab->rows[i].loading = 0;
+                    tab->rows[i].row_seq++;
+                    if (i < count) {
+                        snprintf(tab->rows[i].id, sizeof(tab->rows[i].id), "%.31s", cats[i].id);
+                        snprintf(tab->rows[i].title, sizeof(tab->rows[i].title), "%.127s", cats[i].title);
+                        tab->rows[i].sort = SORT_ADDED_DESC;
+                    } else {
+                        tab->rows[i].id[0] = '\0';
+                        tab->rows[i].title[0] = '\0';
+                        tab->rows[i].sort = SORT_ADDED_DESC;
+                    }
+                }
+            }
+            g_data->cats_state = 1;
+            g_data->cats_error[0] = '\0';
+        } else {
+            g_data->cats_state = -1;
+            snprintf(g_data->cats_error, sizeof(g_data->cats_error), "%s", err);
+        }
+        app_data_bump_version(g_data);
+    }
+    pthread_mutex_unlock(&g_data->lock);
+}
+
+void api_trigger_categories_load(void) {
+    if (!g_data) return;
+    pthread_mutex_lock(&g_data->lock);
+    if (g_data->cats_loading) {
+        pthread_mutex_unlock(&g_data->lock);
+        return;
+    }
+    g_data->cats_seq++;
+    unsigned seq = g_data->cats_seq;
+    g_data->cats_state = 0;
+    g_data->cats_loading = 1;
+    g_data->cats_error[0] = '\0';
+    app_data_bump_version(g_data);
+    pthread_mutex_unlock(&g_data->lock);
+
+    CategoriesLoadReq *req = (CategoriesLoadReq *)malloc(sizeof(CategoriesLoadReq));
+    if (!req) {
+        pthread_mutex_lock(&g_data->lock);
+        g_data->cats_loading = 0;
+        pthread_mutex_unlock(&g_data->lock);
+        return;
+    }
+    req->seq = seq;
+    if (!api_pool_submit(job_categories_load, req)) {
+        pthread_mutex_lock(&g_data->lock);
+        g_data->cats_loading = 0;
+        pthread_mutex_unlock(&g_data->lock);
+    }
+}
+
+typedef struct {
+    unsigned cats_seq;
+    unsigned row_seq;
+    int video_kind;
+    int row_idx;
+    char cat_id[32];
+    CatalogSortMode sort;
+} CategoryRowReq;
+
+static void job_category_row_load(void *arg) {
+    CategoryRowReq *req = (CategoryRowReq *)arg;
+    CategoryRowReq r = *req;
+    free(req);
+    if (!api_pool_is_running()) return;
+
+    char path[384];
+    snprintf(path, sizeof(path),
+             "video/V/2?categoryNb=%s&videoKind=%d&langNb=&itemsPerPage=10&pageNumber=0&level=0&sortParam=%s",
+             r.cat_id, (r.video_kind == 2) ? 2 : 1, catalog_sort_param(r.sort));
+
+    CatalogList tmp;
+    catalog_list_init(&tmp);
+    char err[160] = "";
+    int fetched = fetch_json_array_into_list(path, (r.video_kind == 2) ? 2 : 1, &tmp, err, sizeof(err));
+
+    pthread_mutex_lock(&g_data->lock);
+    BrowseTabData *tab = (r.video_kind == 2) ? &g_data->series_tab : &g_data->movies_tab;
+    if (r.cats_seq == g_data->cats_seq && r.row_idx >= 0 && r.row_idx < tab->row_count) {
+        CategoryRowData *row = &tab->rows[r.row_idx];
+        if (r.row_seq == row->row_seq) {
+            row->loading = 0;
+            row->loaded = 1;
+            if (fetched >= 0) {
+                catalog_list_free(&row->list);
+                row->list = tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                row->list.failed = 0;
+                row->list.err_msg[0] = '\0';
+                row->list.has_more = (fetched >= 10) ? 1 : 0;
+            } else {
+                row->list.failed = 1;
+                snprintf(row->list.err_msg, sizeof(row->list.err_msg), "%s", err);
+            }
+            app_data_bump_version(g_data);
+        }
+    }
+    pthread_mutex_unlock(&g_data->lock);
+    catalog_list_free(&tmp);
+}
+
+void api_trigger_category_row_load(int video_kind, int row_idx, CatalogSortMode sort) {
+    if (!g_data || row_idx < 0 || row_idx >= MAX_BROWSE_CATS) return;
+    if (sort < 0 || sort >= SORT_MODE_COUNT) sort = SORT_ADDED_DESC;
+
+    CategoryRowReq *req = (CategoryRowReq *)calloc(1, sizeof(CategoryRowReq));
+    if (!req) return;
+
+    pthread_mutex_lock(&g_data->lock);
+    BrowseTabData *tab = (video_kind == 2) ? &g_data->series_tab : &g_data->movies_tab;
+    if (g_data->cats_state != 1 || row_idx >= tab->row_count || !tab->rows[row_idx].id[0]) {
+        pthread_mutex_unlock(&g_data->lock);
+        free(req);
+        return;
+    }
+    CategoryRowData *row = &tab->rows[row_idx];
+    row->row_seq++;
+    unsigned my_row_seq = row->row_seq;
+    row->sort = sort;
+    row->loading = 1;
+    row->list.failed = 0;
+    req->cats_seq = g_data->cats_seq;
+    req->row_seq = my_row_seq;
+    req->video_kind = (video_kind == 2) ? 2 : 1;
+    req->row_idx = row_idx;
+    snprintf(req->cat_id, sizeof(req->cat_id), "%s", row->id);
+    req->sort = sort;
+    app_data_bump_version(g_data);
+    pthread_mutex_unlock(&g_data->lock);
+
+    if (!api_pool_submit(job_category_row_load, req)) {
+        pthread_mutex_lock(&g_data->lock);
+        if (row_idx < tab->row_count && tab->rows[row_idx].row_seq == my_row_seq) {
+            tab->rows[row_idx].loading = 0;
+        }
+        pthread_mutex_unlock(&g_data->lock);
+    }
+}
+
+/* ============================================================================
+ * Infinite-Scroll Collection / Group / Staff / Category Loader
  * ============================================================================ */
 typedef struct {
     HuiScreen target_screen;
@@ -764,6 +1007,8 @@ typedef struct {
     int offset;
     CollectionMode col_mode;
     char col_id[32];
+    int video_kind;
+    CatalogSortMode sort_mode;
 } BrowsePageReq;
 
 static void job_browse_page(void *arg) {
@@ -803,6 +1048,13 @@ static void job_browse_page(void *arg) {
             snprintf(path, sizeof(path), "staff/actorID/%s/level/0", r.col_id);
             fetched = fetch_staff_filmography_into_list(path, &tmp, err, sizeof(err));
             force_no_more = 1;
+        } else if (r.col_mode == COLLECTION_MODE_CATEGORY) {
+            int vk = (r.video_kind == 2) ? 2 : 1;
+            snprintf(path, sizeof(path),
+                     "video/V/2?categoryNb=%s&videoKind=%d&langNb=&itemsPerPage=30&pageNumber=%d&level=0&sortParam=%s",
+                     r.col_id, vk, r.page, catalog_sort_param(r.sort_mode));
+            fetched = fetch_json_array_into_list(path, vk, &tmp, err, sizeof(err));
+            if (fetched >= 0 && fetched < 30) force_no_more = 1;
         }
     }
 
@@ -829,8 +1081,9 @@ static void job_browse_page(void *arg) {
     catalog_list_free(&tmp);
 }
 
-void api_trigger_browse_page(HuiScreen target_screen, int reset,
-                             CollectionMode col_mode, const char *col_id) {
+static void trigger_browse_page_ex(HuiScreen target_screen, int reset,
+                                   CollectionMode col_mode, const char *col_id,
+                                   int video_kind, CatalogSortMode sort_mode) {
     if (!g_data) return;
     BrowsePageReq *req = (BrowsePageReq *)calloc(1, sizeof(BrowsePageReq));
     if (!req) return;
@@ -853,6 +1106,8 @@ void api_trigger_browse_page(HuiScreen target_screen, int reset,
     req->page = dst->next_page;
     req->offset = dst->next_offset;
     req->col_mode = col_mode;
+    req->video_kind = (video_kind == 2) ? 2 : 1;
+    req->sort_mode = (sort_mode >= 0 && sort_mode < SORT_MODE_COUNT) ? sort_mode : SORT_ADDED_DESC;
     if (col_id) snprintf(req->col_id, sizeof(req->col_id), "%s", col_id);
     app_data_bump_version(g_data);
     pthread_mutex_unlock(&g_data->lock);
@@ -862,6 +1117,17 @@ void api_trigger_browse_page(HuiScreen target_screen, int reset,
         dst->loading = 0;
         pthread_mutex_unlock(&g_data->lock);
     }
+}
+
+void api_trigger_browse_page(HuiScreen target_screen, int reset,
+                             CollectionMode col_mode, const char *col_id) {
+    trigger_browse_page_ex(target_screen, reset, col_mode, col_id, 1, SORT_ADDED_DESC);
+}
+
+void api_trigger_category_grid_page(int reset, const char *category_id,
+                                    int video_kind, CatalogSortMode sort_mode) {
+    trigger_browse_page_ex(HUI_SCREEN_COLLECTION_GRID, reset,
+                           COLLECTION_MODE_CATEGORY, category_id, video_kind, sort_mode);
 }
 
 /* ============================================================================

@@ -36,10 +36,22 @@ typedef struct {
 
 typedef struct {
     char id[32];
-    char title[96];
+    char title[128];
 } CatalogCategory;
 
-#define MAX_HOME_GROUPS 10
+typedef enum {
+    SORT_ADDED_DESC = 0,  /* "desc"          -> الأحدث إضافةً (الافتراضي) */
+    SORT_RELEASE_DESC,    /* "r_desc"        -> الأحدث إصداراً */
+    SORT_RELEASE_ASC,     /* "r_asc"         -> الأقدم إصداراً */
+    SORT_STARS_DESC,      /* "stars_desc"    -> الأعلى تقييماً */
+    SORT_VIEWS_DESC,      /* "views_desc"    -> الأكثر مشاهدة */
+    SORT_AR_TITLE_ASC,    /* "ar_title_asc"  -> الاسم (أ - ي) */
+    SORT_EN_TITLE_ASC,    /* "en_title_asc"  -> الاسم (A - Z) */
+    SORT_MODE_COUNT
+} CatalogSortMode;
+
+#define MAX_HOME_GROUPS 24
+#define MAX_BROWSE_CATS 32
 #define MAX_INTRO_SKIPS 8
 #define MAX_STAFF_MEMBERS 12
 #define MAX_EMBEDDED_SUBS 16
@@ -68,7 +80,8 @@ typedef enum {
     COLLECTION_MODE_NONE = 0,
     COLLECTION_MODE_GROUP = 1,
     COLLECTION_MODE_FRANCHISE = 2,
-    COLLECTION_MODE_STAFF = 3
+    COLLECTION_MODE_STAFF = 3,
+    COLLECTION_MODE_CATEGORY = 4
 } CollectionMode;
 
 typedef struct {
@@ -86,6 +99,8 @@ typedef struct {
     int col_mode; /* CollectionMode */
     char col_id[32];
     char col_title[128];
+    int col_video_kind;
+    int col_sort_mode;
     int col_sel;
     float col_scroll_y;
     int home_focus_row;
@@ -229,5 +244,10 @@ void catalog_sort_embedded_subs(EmbeddedSubTrack *tracks, int count);
 
 int catalog_collect_embedded_subs(const struct cJSON *info, const char *preferred_lang,
                                   EmbeddedSubTrack *out, int max_out);
+
+const char *catalog_sort_param(CatalogSortMode mode);
+const char *catalog_sort_label_ar(CatalogSortMode mode);
+const char *catalog_sort_short_label_ar(CatalogSortMode mode);
+int catalog_parse_categories(const struct cJSON *root, CatalogCategory *out, int max_out);
 
 #endif

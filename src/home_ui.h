@@ -7,14 +7,16 @@
 #include <SDL2/SDL.h>
 #include <stdint.h>
 
-#define HUI_SIDEBAR_COUNT 3
+#define HUI_SIDEBAR_COUNT 5
 
 typedef enum {
     HUI_SCREEN_HOME = 0,
-    HUI_SCREEN_SEARCH = 1,
-    HUI_SCREEN_SETTINGS = 2,
-    HUI_SCREEN_SERIES_DETAIL = 3,
-    HUI_SCREEN_COLLECTION_GRID = 4
+    HUI_SCREEN_MOVIES = 1,
+    HUI_SCREEN_SERIES = 2,
+    HUI_SCREEN_SEARCH = 3,
+    HUI_SCREEN_SETTINGS = 4,
+    HUI_SCREEN_SERIES_DETAIL = 5,
+    HUI_SCREEN_COLLECTION_GRID = 6
 } HuiScreen;
 
 typedef enum {
@@ -46,10 +48,13 @@ typedef struct {
     const HuiCardView *items;
     int count;
     int show_progress;
-    int has_more;            /* 1 -> renders focusable "عرض المزيد" card at index count */
+    int has_more;            /* 1 -> renders focusable "عرض الكل" / "عرض المزيد" card at index count */
+    int has_sort;            /* 1 -> renders focusable "الترتيب" glass action card after has_more */
+    const char *sort_label;  /* short Arabic sort label shown on Sort action card */
+    int row_loading;         /* 1 -> renders translucent glass skeleton cards while row fetches */
 } HuiRowView;
 
-#define HUI_MAX_HOME_ROWS (MAX_HOME_GROUPS + 3) /* CW + Featured + dynamic groups + Franchises */
+#define HUI_MAX_HOME_ROWS 32
 
 /* Unfold Home Screen constants */
 #define UF_CLIP_TOP   104
@@ -67,12 +72,12 @@ typedef struct {
 #define UF_DIM        0.40f
 
 typedef struct {
-    /* 3-Capsule Floating Glass Top Bar (0=Home, 1=Search, 2=Settings) */
+    /* 3-Capsule Floating Glass Top Bar (0=Home/Brand, 1=Movies, 2=Series, 3=Search, 4=Settings) */
     HuiScreen active_screen;
     int sidebar_focused;
-    int sidebar_sel;          /* 0..2 */
+    int sidebar_sel;          /* 0..4 */
     float sidebar_expand;     /* legacy field kept for compatibility */
-    float topbar_pill_x;      /* gliding focus pill X in center capsule */
+    float topbar_pill_x;      /* gliding focus pill X in center capsule (idx 1..3) */
     float topbar_pill_sx;     /* velocity stretch X */
     float topbar_pill_sy;     /* velocity stretch Y */
     float topbar_nudge_x;     /* edge-bounce X */
@@ -83,7 +88,7 @@ typedef struct {
     /* Ambient palette glow */
     UiAmbient ambient;
 
-    /* Home Screen: Unfold Expand-in-Place Carousel (0-indexed rows) */
+    /* Home / Movies / Series Screen: Unfold Expand-in-Place Carousel (0-indexed rows) */
     HuiRowView home_rows[HUI_MAX_HOME_ROWS];
     int home_row_count;
     int home_stage_row;       /* active stage row pinned at top stage (0..home_row_count-1) */
@@ -102,7 +107,7 @@ typedef struct {
     int home_failed;
     const char *home_error;
 
-    /* Infinite-Scroll Browse Grid (Collection/Group/Staff) */
+    /* Infinite-Scroll Browse Grid (Collection/Group/Staff/Category View All) */
     const char *grid_title;
     const HuiCardView *grid_items;
     int grid_count;
@@ -113,6 +118,16 @@ typedef struct {
     int grid_failed;
     const char *grid_error;
     int grid_show_back;       /* 1 for HUI_SCREEN_COLLECTION_GRID */
+    int grid_show_sort;       /* 1 ONLY for COLLECTION_MODE_CATEGORY */
+    const char *grid_sort_label; /* short Arabic sort label for top-left Sort button */
+    int grid_zone;            /* 0=grid cards, 1=header bar */
+    int grid_hdr_col;         /* 0=Back (right), 1=Sort (left) */
+
+    /* Shared Glass Sort Dropdown Overlay (rendered as final top layer) */
+    int sort_dd_open;
+    int sort_dd_sel;          /* 0 .. SORT_MODE_COUNT-1 */
+    CatalogSortMode sort_dd_active;
+    SDL_Rect sort_dd_anchor;
 
     /* Search Screen */
     const char *search_query;
@@ -196,7 +211,7 @@ SDL_Rect hui_sidebar_item_rect(int idx, float expand);
 int hui_hit_test_sidebar(int mx, int my, float expand);
 int hui_hit_test_topbar_brand(int mx, int my);
 
-/* Unfold Home Screen geometry & hit-testing */
+/* Unfold Home / Movies / Series Screen geometry & hit-testing */
 SDL_Rect hui_unfold_card_rect(const HuiModel *m, int row, int col);
 int hui_unfold_carry_col(const HuiModel *m, int from_row, int from_col, int to_row);
 float hui_unfold_target_row_scroll_x(int col, int count, int is_stage);
@@ -205,6 +220,9 @@ int hui_hit_test_home_row_card(const HuiModel *m, int mx, int my, int *out_row, 
 /* Shared screen geometry & hit-testing helpers */
 SDL_Rect hui_retry_btn_rect(void);
 SDL_Rect hui_grid_back_rect(void);
+SDL_Rect hui_grid_sort_rect(void);
+SDL_Rect hui_sort_dropdown_rect(SDL_Rect anchor);
+int hui_hit_test_sort_dropdown(SDL_Rect anchor, int mx, int my);
 SDL_Rect hui_search_input_rect(void);
 SDL_Rect hui_search_clear_rect(void);
 SDL_Rect hui_search_filter_rect(int col);

@@ -1170,9 +1170,9 @@ static float eval_icon_sdf(UiIconId id, float x, float y) {
             return d1 < d2 ? d1 : d2;
         }
         case UI_ICON_BACK: {
-            float d1 = sd_segment(x, y, -0.52f, 0.0f, 0.54f, 0.0f) - sw;
-            float d2 = sd_segment(x, y, -0.52f, 0.0f, -0.02f, -0.45f) - sw;
-            float d3 = sd_segment(x, y, -0.52f, 0.0f, -0.02f,  0.45f) - sw;
+            float d1 = sd_segment(x, y, -0.54f, 0.0f, 0.52f, 0.0f) - sw;
+            float d2 = sd_segment(x, y,  0.52f, 0.0f, 0.02f, -0.45f) - sw;
+            float d3 = sd_segment(x, y,  0.52f, 0.0f, 0.02f,  0.45f) - sw;
             float d = d1 < d2 ? d1 : d2;
             return d < d3 ? d : d3;
         }
@@ -1260,6 +1260,42 @@ static float eval_icon_sdf(UiIconId id, float x, float y) {
             float d1 = sd_segment(x, y, -0.52f, 0.04f, -0.14f, 0.42f) - 0.10f;
             float d2 = sd_segment(x, y, -0.14f, 0.42f, 0.56f, -0.36f) - 0.10f;
             return d1 < d2 ? d1 : d2;
+        }
+        case UI_ICON_MOVIES: {
+            /* Clapperboard / film frame */
+            float frame = fabsf(sd_box(x, y, 0.62f, 0.50f, 0.12f)) - 0.068f;
+            float bar   = sd_segment(x, y, -0.60f, -0.18f, 0.60f, -0.18f) - 0.060f;
+            float s1    = sd_segment(x, y, -0.26f, -0.48f, -0.10f, -0.18f) - 0.056f;
+            float s2    = sd_segment(x, y,  0.14f, -0.48f,  0.30f, -0.18f) - 0.056f;
+            float d = frame < bar ? frame : bar;
+            if (s1 < d) d = s1;
+            if (s2 < d) d = s2;
+            return d;
+        }
+        case UI_ICON_SERIES: {
+            /* TV monitor screen + stand */
+            float scr  = fabsf(sd_box(x, y + 0.08f, 0.64f, 0.44f, 0.12f)) - 0.068f;
+            float neck = sd_segment(x, y, 0.0f, 0.36f, 0.0f, 0.54f) - 0.068f;
+            float base = sd_segment(x, y, -0.34f, 0.54f, 0.34f, 0.54f) - 0.068f;
+            float d = scr < neck ? scr : neck;
+            if (base < d) d = base;
+            return d;
+        }
+        case UI_ICON_SORT: {
+            /* Up & down sort arrows */
+            const float sws = 0.072f;
+            float u0 = sd_segment(x, y, -0.28f,  0.48f, -0.28f, -0.48f) - sws;
+            float u1 = sd_segment(x, y, -0.28f, -0.48f, -0.54f, -0.18f) - sws;
+            float u2 = sd_segment(x, y, -0.28f, -0.48f, -0.02f, -0.18f) - sws;
+            float v0 = sd_segment(x, y,  0.28f, -0.48f,  0.28f,  0.48f) - sws;
+            float v1 = sd_segment(x, y,  0.28f,  0.48f,  0.02f,  0.18f) - sws;
+            float v2 = sd_segment(x, y,  0.28f,  0.48f,  0.54f,  0.18f) - sws;
+            float d = u0 < u1 ? u0 : u1;
+            if (u2 < d) d = u2;
+            if (v0 < d) d = v0;
+            if (v1 < d) d = v1;
+            if (v2 < d) d = v2;
+            return d;
         }
         default:
             return 1.0f;

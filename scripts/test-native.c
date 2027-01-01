@@ -248,25 +248,31 @@ static void test_continue_watching_and_fuzzy_search(void) {
     utf8_pop_char(u8);
     assert(strcmp(u8, "أحم") == 0);
 
-    /* 3. 3-Capsule Floating Glass Top Bar & Search/Settings UI geometry */
+    /* 3. 3-Capsule Floating Glass Top Bar (5 RTL items) & Search/Settings UI geometry */
     assert(hui_sidebar_width(0.0f) == 0);
-    SDL_Rect r_home = hui_sidebar_item_rect(0, 0.0f);
-    SDL_Rect r_srch = hui_sidebar_item_rect(1, 0.0f);
-    SDL_Rect r_set  = hui_sidebar_item_rect(2, 0.0f);
-    SDL_Rect r_brand = hui_topbar_brand_rect();
-    /* RTL order: Brand (top-right) > Home (center-right) > Search (center-left) > Settings (top-left) */
-    assert(r_brand.x > r_home.x && r_home.x > r_srch.x && r_srch.x > r_set.x);
+    SDL_Rect r_home   = hui_sidebar_item_rect(0, 0.0f);
+    SDL_Rect r_movies = hui_sidebar_item_rect(1, 0.0f);
+    SDL_Rect r_series = hui_sidebar_item_rect(2, 0.0f);
+    SDL_Rect r_srch   = hui_sidebar_item_rect(3, 0.0f);
+    SDL_Rect r_set    = hui_sidebar_item_rect(4, 0.0f);
+    SDL_Rect r_brand  = hui_topbar_brand_rect();
+    SDL_Rect r_center = hui_topbar_center_rect();
+    assert(r_center.w == 632);
+    assert(r_home.x == r_brand.x && r_home.y == r_brand.y && r_home.w == r_brand.w);
+    /* RTL order: Brand/Home (right) > Movies > Series > Search > Settings (left) */
+    assert(r_home.x > r_movies.x && r_movies.x > r_series.x && r_series.x > r_srch.x && r_srch.x > r_set.x);
     assert(r_set.x == 48 && r_set.w == 68 && r_set.h == 68);
-    assert(hui_hit_test_sidebar(r_home.x + 20, r_home.y + 20, 0.0f) == 0); /* Home */
-    assert(hui_hit_test_sidebar(r_srch.x + 20, r_srch.y + 20, 0.0f) == 1); /* Search */
-    assert(hui_hit_test_sidebar(r_set.x + 20,  r_set.y + 20,  0.0f) == 2); /* Settings */
-    assert(hui_hit_test_sidebar(r_brand.x + 20, r_brand.y + 20, 0.0f) == -1); /* Logo is non-focusable */
+    assert(hui_hit_test_sidebar(r_home.x + 20,   r_home.y + 20,   0.0f) == 0); /* Brand/Home */
+    assert(hui_hit_test_sidebar(r_movies.x + 20, r_movies.y + 20, 0.0f) == 1); /* Movies */
+    assert(hui_hit_test_sidebar(r_series.x + 20, r_series.y + 20, 0.0f) == 2); /* Series */
+    assert(hui_hit_test_sidebar(r_srch.x + 20,   r_srch.y + 20,   0.0f) == 3); /* Search */
+    assert(hui_hit_test_sidebar(r_set.x + 20,    r_set.y + 20,    0.0f) == 4); /* Settings */
     assert(hui_hit_test_topbar_brand(r_brand.x + 20, r_brand.y + 20) == 1);
     assert(hui_search_filter_rect(0).h == 72);
     assert(hui_settings_row_rect(0).h == 80);
     assert(hui_retry_btn_rect().w == 360 && hui_retry_btn_rect().h == 80);
 
-    printf("  PASS: Continue Watching (10 MRU), Arabic/English fuzzy search, and 3-capsule Floating Glass Top Bar\n");
+    printf("  PASS: Continue Watching (10 MRU), Arabic/English fuzzy search, and 5-item RTL Top Bar\n");
 }
 
 static void test_growable_catalog_and_seasons(void) {
@@ -656,8 +662,8 @@ static void test_phase3_discovery_and_nav(void) {
     nav_stack_clear(&ns);
     assert(ns.depth == 0);
 
-    /* 5. Phase 3 UI layout invariants (Show More hit-test, 3-item sidebar without Categories) */
-    assert(HUI_SIDEBAR_COUNT == 3);
+    /* 5. Phase 3 UI layout invariants (Show More hit-test, 5-item RTL topbar) */
+    assert(HUI_SIDEBAR_COUNT == 5);
     assert(hui_grid_back_rect().w == 176 && hui_grid_back_rect().h == 68);
     assert(hui_sd_target_rec_scroll_x(10, 12) > 0.0f);
     assert(hui_sd_target_scroll_y_ex(5, 0, 12) > 0.0f);
@@ -864,14 +870,18 @@ static void test_subtitle_sanitize_and_glyph_guard(void) {
 }
 
 static void test_sidebar_no_categories(void) {
-    assert(HUI_SIDEBAR_COUNT == 3);
+    assert(HUI_SIDEBAR_COUNT == 5);
     assert(hui_sidebar_screen_for_index(0) == HUI_SCREEN_HOME);
-    assert(hui_sidebar_screen_for_index(1) == HUI_SCREEN_SEARCH);
-    assert(hui_sidebar_screen_for_index(2) == HUI_SCREEN_SETTINGS);
+    assert(hui_sidebar_screen_for_index(1) == HUI_SCREEN_MOVIES);
+    assert(hui_sidebar_screen_for_index(2) == HUI_SCREEN_SERIES);
+    assert(hui_sidebar_screen_for_index(3) == HUI_SCREEN_SEARCH);
+    assert(hui_sidebar_screen_for_index(4) == HUI_SCREEN_SETTINGS);
     assert(hui_sidebar_index_for_screen(HUI_SCREEN_HOME) == 0);
-    assert(hui_sidebar_index_for_screen(HUI_SCREEN_SEARCH) == 1);
-    assert(hui_sidebar_index_for_screen(HUI_SCREEN_SETTINGS) == 2);
-    printf("  PASS: 3-item Sidebar mapping without Categories (Home, Search, Settings)\n");
+    assert(hui_sidebar_index_for_screen(HUI_SCREEN_MOVIES) == 1);
+    assert(hui_sidebar_index_for_screen(HUI_SCREEN_SERIES) == 2);
+    assert(hui_sidebar_index_for_screen(HUI_SCREEN_SEARCH) == 3);
+    assert(hui_sidebar_index_for_screen(HUI_SCREEN_SETTINGS) == 4);
+    printf("  PASS: 5-item RTL Top Bar mapping (Home/Brand, Movies, Series, Search, Settings)\n");
 }
 
 static void test_v046_hardening_and_edge_cases(void) {
@@ -1523,6 +1533,123 @@ static void test_v120_console_mode_and_optimizations(void) {
     printf("  PASS: v1.2.0 Console Mode (util, async progress, prenorm fuzzy, sub arena+hash, Bezier LUT, FP16.16 downscale, baked corners, .cimg)\n");
 }
 
+static void test_v130_categories_sort_and_rtl(void) {
+    /* 1. Home parity & browse capacity limits */
+    assert(MAX_HOME_GROUPS >= 24);
+    assert(MAX_BROWSE_CATS >= 32);
+    assert(HUI_MAX_HOME_ROWS >= 32);
+    assert(COLLECTION_MODE_CATEGORY == 4);
+
+    /* 2. Server-side sortParam strings & Arabic dropdown/pill labels */
+    assert(SORT_MODE_COUNT == 7);
+    assert(strcmp(catalog_sort_param(SORT_ADDED_DESC),   "desc") == 0);
+    assert(strcmp(catalog_sort_param(SORT_RELEASE_DESC), "r_desc") == 0);
+    assert(strcmp(catalog_sort_param(SORT_RELEASE_ASC),  "r_asc") == 0);
+    assert(strcmp(catalog_sort_param(SORT_STARS_DESC),   "stars_desc") == 0);
+    assert(strcmp(catalog_sort_param(SORT_VIEWS_DESC),   "views_desc") == 0);
+    assert(strcmp(catalog_sort_param(SORT_AR_TITLE_ASC), "ar_title_asc") == 0);
+    assert(strcmp(catalog_sort_param(SORT_EN_TITLE_ASC), "en_title_asc") == 0);
+    assert(strcmp(catalog_sort_param((CatalogSortMode)99), "desc") == 0);
+    for (int i = 0; i < SORT_MODE_COUNT; i++) {
+        assert(catalog_sort_label_ar((CatalogSortMode)i)[0] != '\0');
+        assert(catalog_sort_short_label_ar((CatalogSortMode)i)[0] != '\0');
+    }
+
+    /* 3. catalog_parse_categories(): nb/id, arTitle/enTitle fallbacks, skip invalid & duplicates */
+    const char *cats_json =
+        "["
+        "{\"nb\": 1, \"arTitle\": \"أكشن\", \"enTitle\": \"Action\"},"
+        "{\"nb\": \"2\", \"enTitle\": \"Comedy\"},"
+        "{\"id\": 3, \"ar_title\": \"دراما\"},"
+        "{\"nb\": 1, \"arTitle\": \"مكرر\"},"
+        "{\"nb\": \"\", \"arTitle\": \"بدون معرف\"},"
+        "{\"nb\": 9, \"arTitle\": \"   \"},"
+        "{\"nb\": 4, \"title\": \"رعب\"}"
+        "]";
+    cJSON *croot = cJSON_Parse(cats_json);
+    assert(croot != NULL);
+    CatalogCategory cats[8];
+    int ccnt = catalog_parse_categories(croot, cats, 8);
+    cJSON_Delete(croot);
+    assert(ccnt == 4);
+    assert(strcmp(cats[0].id, "1") == 0 && strcmp(cats[0].title, "أكشن") == 0);
+    assert(strcmp(cats[1].id, "2") == 0 && strcmp(cats[1].title, "Comedy") == 0);
+    assert(strcmp(cats[2].id, "3") == 0 && strcmp(cats[2].title, "دراما") == 0);
+    assert(strcmp(cats[3].id, "4") == 0 && strcmp(cats[3].title, "رعب") == 0);
+
+    /* Wrapper { "data": [...] } fallback */
+    cJSON *wroot = cJSON_Parse("{\"data\":[{\"nb\":7,\"arTitle\":\"خيال علمي\"}]}");
+    assert(wroot != NULL);
+    assert(catalog_parse_categories(wroot, cats, 8) == 1);
+    assert(strcmp(cats[0].id, "7") == 0 && strcmp(cats[0].title, "خيال علمي") == 0);
+    cJSON_Delete(wroot);
+
+    /* 4. View All RTL Back (right), Sort Button (left), and Sort Dropdown safe bounds */
+    SDL_Rect back_r = hui_grid_back_rect();
+    SDL_Rect sort_r = hui_grid_sort_rect();
+    assert(back_r.x > 1600 && back_r.w == 176 && back_r.h == 68);
+    assert(sort_r.x == 48 && sort_r.w == 300 && sort_r.h == 68);
+
+    SDL_Rect dd_top = hui_sort_dropdown_rect(sort_r);
+    assert(dd_top.x >= 48 && dd_top.x <= 1532);
+    assert(dd_top.w == 340 && dd_top.h == 452);
+    assert(dd_top.y == sort_r.y + sort_r.h + 10);
+    assert(hui_hit_test_sort_dropdown(sort_r, dd_top.x + 50, dd_top.y + 20) == 0);
+    assert(hui_hit_test_sort_dropdown(sort_r, dd_top.x + 50, dd_top.y + dd_top.h - 20) == SORT_MODE_COUNT - 1);
+    assert(hui_hit_test_sort_dropdown(sort_r, dd_top.x + dd_top.w + 50, dd_top.y + 20) == -1);
+
+    /* Anchor near bottom-right: clamps X <= 1532 and flips Y above anchor */
+    SDL_Rect low_anchor = { 1700, 820, 240, 120 };
+    SDL_Rect dd_low = hui_sort_dropdown_rect(low_anchor);
+    assert(dd_low.x >= 48 && dd_low.x <= 1532);
+    assert(dd_low.y + dd_low.h <= low_anchor.y);
+    assert(dd_low.y >= 104);
+
+    /* 5. RTL 5-Column Grid hit-test: col 0 on the right (x > 1500), col 4 on the left (x == 48) */
+    HuiModel gm;
+    memset(&gm, 0, sizeof(gm));
+    gm.grid_count = 5;
+    gm.grid_scroll_y = 0.0f;
+    assert(hui_hit_test_browse_grid(&gm, 1560, 240) == 0);
+    assert(hui_hit_test_browse_grid(&gm, 60,   240) == 4);
+
+    /* 6. RTL Detail Episodes (4-col) & Similar Titles hit-test */
+    gm.sd_series.kind = 2;
+    gm.sd_season_count = 1;
+    gm.sd_episode_count = 4;
+    gm.sd_scroll_y = 0.0f;
+    assert(hui_hit_test_sd_episodes(&gm, 1700, 690) == 0);
+    assert(hui_hit_test_sd_episodes(&gm, 200,  690) == 3);
+
+    gm.sd_series.kind = 1;
+    gm.sd_season_count = 0;
+    gm.sd_episode_count = 0;
+    gm.sd_rec_count = 3;
+    gm.sd_rec_scroll_x = 0.0f;
+    assert(hui_hit_test_sd_recs(&gm, 1700, 660) == 0);
+    assert(hui_hit_test_sd_recs(&gm, 1450, 660) == 1);
+
+    /* 7. Unfold category row: View All (count) + Sort card (count + 1) to its left */
+    HuiModel um;
+    memset(&um, 0, sizeof(um));
+    um.home_row_count = 1;
+    um.home_stage_row = 0;
+    um.home_rows[0].count = 1;
+    um.home_rows[0].has_more = 1;
+    um.home_rows[0].has_sort = 1;
+    um.home_rows[0].sort_label = "الأحدث";
+    um.home_row_uk[0] = 1.0f;
+    um.home_row_fc[0] = 0.0f;
+    SDL_Rect r_more = hui_unfold_card_rect(&um, 0, 1);
+    SDL_Rect r_sort = hui_unfold_card_rect(&um, 0, 2);
+    assert(r_more.w > 0 && r_sort.w > 0 && r_sort.x < r_more.x);
+    int hr = -1, hc = -1;
+    assert(hui_hit_test_home_row_card(&um, r_sort.x + 20, r_sort.y + 40, &hr, &hc) == 1);
+    assert(hr == 0 && hc == 2);
+
+    printf("  PASS: v1.3.0 categories, sortParam v5.3.3, Sort Dropdown safe bounds, Unfold sort card, and RTL grids\n");
+}
+
 int main(void) {
     printf("Running native C unit tests (ASan + UBSan)...\n");
     test_arabic_shaping();
@@ -1547,6 +1674,7 @@ int main(void) {
     test_v110_liquid_glass_and_pipeline();
     test_v112_banner_keys_and_visible_range();
     test_v120_console_mode_and_optimizations();
+    test_v130_categories_sort_and_rtl();
     printf("All native C unit tests passed cleanly.\n");
     return 0;
 }

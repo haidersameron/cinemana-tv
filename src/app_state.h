@@ -55,11 +55,27 @@ typedef struct {
 } SubFetchResult;
 
 typedef struct {
-    int kind;      /* 0=CW, 1=group, 2=franchises, 3=featured(hero) */
+    int kind;      /* 0=CW, 1=group, 2=franchises, 3=featured(hero), 4=newly_added */
     int group_idx;
     int count;
     int has_more;
 } HomeRowMeta;
+
+typedef struct {
+    char id[32];             /* category nb */
+    char title[128];         /* Arabic category title */
+    CatalogSortMode sort;    /* per-row active sort mode (default SORT_ADDED_DESC) */
+    CatalogList list;        /* holds up to 10 items for this row */
+    int loaded;              /* 0=not fetched yet, 1=loaded */
+    int loading;             /* 1=in-flight */
+    unsigned row_seq;        /* incremented on every in-place re-sort */
+} CategoryRowData;
+
+typedef struct {
+    int video_kind;          /* 1=Movies, 2=Series */
+    CategoryRowData rows[MAX_BROWSE_CATS];
+    int row_count;
+} BrowseTabData;
 
 typedef struct {
     CatalogItem *items;
@@ -76,6 +92,7 @@ typedef struct {
 
     CatalogList hero;
     CatalogList cw;
+    CatalogList newly_added;
     CatalogGroup home_groups[MAX_HOME_GROUPS];
     int home_group_count;
     unsigned home_seq;
@@ -84,10 +101,20 @@ typedef struct {
     int home_groups_done;
     int home_banners_done;
     int home_cols_done;
+    int home_newly_done;
     int64_t home_t0_ms;
 
     CollectionItemApi collections[MAX_COLLECTIONS];
     int collection_count;
+
+    CatalogCategory categories[MAX_BROWSE_CATS];
+    int category_count;
+    int cats_state;          /* 0=idle/loading, 1=loaded, -1=error */
+    int cats_loading;        /* 1=in-flight */
+    char cats_error[256];
+    unsigned cats_seq;
+    BrowseTabData movies_tab;
+    BrowseTabData series_tab;
 
     CatalogList search_list;
     SeriesDetailState series_detail;

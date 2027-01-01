@@ -313,6 +313,80 @@ static void pick_detail_play_target_locked(CatalogItem *out_target,
     if (out_target) *out_target = target;
 }
 
+typedef struct {
+    int stage_row;
+    int ptr_hold;
+    int ptr_row;
+    int ptr_col;
+    int col[MAX_BROWSE_CATS];
+    UiTween uk[MAX_BROWSE_CATS];
+    UiTween fc[MAX_BROWSE_CATS];
+    UiTween sx[MAX_BROWSE_CATS];
+    UiTween sy;
+    UiNudge nudge;
+    CachedView cv_rows[MAX_BROWSE_CATS];
+} BrowseTabUi;
+
+static void browse_tab_ui_init(BrowseTabUi *ui) {
+    memset(ui, 0, sizeof(*ui));
+    ui->ptr_row = -1;
+    ui->ptr_col = -1;
+    for (int i = 0; i < MAX_BROWSE_CATS; i++) {
+        ui_tween_set(&ui->uk[i], (i == 0) ? 1.0f : 0.0f);
+        ui_tween_set(&ui->fc[i], 0.0f);
+        ui_tween_set(&ui->sx[i], 0.0f);
+    }
+    ui_tween_set(&ui->sy, 0.0f);
+}
+
+static void browse_tab_ui_free(BrowseTabUi *ui) {
+    for (int i = 0; i < MAX_BROWSE_CATS; i++) {
+        cached_view_free(&ui->cv_rows[i]);
+    }
+}
+
+static void ensure_browse_tab_loaded(HuiScreen screen, int stage_row) {
+    if (screen != HUI_SCREEN_MOVIES && screen != HUI_SCREEN_SERIES) return;
+    int vk = (screen == HUI_SCREEN_SERIES) ? 2 : 1;
+    int want_cats = 0;
+    struct { int idx; CatalogSortMode sort; } to_load[8];
+    int to_load_n = 0;
+
+    pthread_mutex_lock(&g_data.lock);
+    if (g_data.cats_state == 0 && !g_data.cats_loading) {
+        want_cats = 1;
+    } else if (g_data.cats_state == 1) {
+        BrowseTabData *tab = (vk == 2) ? &g_data.series_tab : &g_data.movies_tab;
+        /* Map visual stage_row -> underlying tab row index (accounting for any hidden empty rows) */
+        int vis_idx = 0;
+        int target_cat_row = 0;
+        for (int i = 0; i < tab->row_count; i++) {
+            const CategoryRowData *cr = &tab->rows[i];
+            if (cr->loaded && !cr->loading && cr->list.count == 0) continue;
+            if (vis_idx == stage_row) { target_cat_row = i; break; }
+            target_cat_row = i;
+            vis_idx++;
+        }
+        int lo = target_cat_row - 2;
+        int hi = target_cat_row + 2;
+        if (lo < 0) lo = 0;
+        if (hi >= tab->row_count) hi = tab->row_count - 1;
+        for (int r = lo; r <= hi && to_load_n < 8; r++) {
+            if (!tab->rows[r].loaded && !tab->rows[r].loading) {
+                to_load[to_load_n].idx = r;
+                to_load[to_load_n].sort = tab->rows[r].sort;
+                to_load_n++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_data.lock);
+
+    if (want_cats) api_trigger_categories_load();
+    for (int i = 0; i < to_load_n; i++) {
+        api_trigger_category_row_load(vk, to_load[i].idx, to_load[i].sort);
+    }
+}
+
 static void activate_home_row_card_locked(const HomeRowMeta *rm, int col,
                                           CatalogItem *act_target, int *want_activate,
                                           int *want_open_col, CollectionMode *req_col_mode,
@@ -325,6 +399,9 @@ static void activate_home_row_card_locked(const HomeRowMeta *rm, int col,
         *want_activate = 1;
     } else if (rm->kind == 3 && col < g_data.hero.count) {
         *act_target = g_data.hero.items[col];
+        *want_activate = 1;
+    } else if (rm->kind == 4 && col < g_data.newly_added.count) {
+        *act_target = g_data.newly_added.items[col];
         *want_activate = 1;
     } else if (rm->kind == 1 && rm->group_idx >= 0 && rm->group_idx < g_data.home_group_count) {
         const CatalogGroup *grp = &g_data.home_groups[rm->group_idx];
@@ -351,6 +428,10 @@ typedef struct {
     int cw_count;
     int home_rows;
     HomeRowMeta home_rmeta[HUI_MAX_HOME_ROWS];
+    int browse_rows;
+    HomeRowMeta browse_rmeta[MAX_BROWSE_CATS];
+    int browse_has_sort[MAX_BROWSE_CATS];
+    CatalogSortMode browse_sort[MAX_BROWSE_CATS];
     int col_count;
     int srch_count;
     int sd_kind;
@@ -378,6 +459,8 @@ static void take_nav_snap(NavSnap *sn, HuiScreen active_screen, int mode_player,
         sn->home_rmeta[sn->home_rows++] = (HomeRowMeta){ 0, -1, sn->cw_count, 0 };
     if (g_data.hero.count > 0 && sn->home_rows < HUI_MAX_HOME_ROWS)
         sn->home_rmeta[sn->home_rows++] = (HomeRowMeta){ 3, -1, g_data.hero.count, 0 };
+    if (g_data.newly_added.count > 0 && sn->home_rows < HUI_MAX_HOME_ROWS)
+        sn->home_rmeta[sn->home_rows++] = (HomeRowMeta){ 4, -1, g_data.newly_added.count, 0 };
     for (int gi = 0; gi < g_data.home_group_count && sn->home_rows < HUI_MAX_HOME_ROWS; gi++) {
         if (g_data.home_groups[gi].list.count > 0) {
             int hm_flag = (g_data.home_groups[gi].has_pagination && g_data.home_groups[gi].id[0]) ? 1 : 0;
@@ -386,6 +469,20 @@ static void take_nav_snap(NavSnap *sn, HuiScreen active_screen, int mode_player,
     }
     if (g_data.collection_count > 0 && sn->home_rows < HUI_MAX_HOME_ROWS)
         sn->home_rmeta[sn->home_rows++] = (HomeRowMeta){ 2, -1, g_data.collection_count, 0 };
+
+    if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+        const BrowseTabData *tab = (active_screen == HUI_SCREEN_SERIES) ? &g_data.series_tab : &g_data.movies_tab;
+        for (int ci = 0; ci < tab->row_count && sn->browse_rows < MAX_BROWSE_CATS; ci++) {
+            const CategoryRowData *cr = &tab->rows[ci];
+            if (cr->loaded && !cr->loading && cr->list.count == 0) continue;
+            int cnt = cr->list.count;
+            int has_actions = (cnt > 0) ? 1 : 0;
+            int idx = sn->browse_rows++;
+            sn->browse_rmeta[idx] = (HomeRowMeta){ 5, ci, cnt, has_actions };
+            sn->browse_has_sort[idx] = has_actions;
+            sn->browse_sort[idx] = cr->sort;
+        }
+    }
 
     sn->col_count = g_data.col_videos.count;
     sn->srch_count = g_data.search_list.count;
@@ -401,6 +498,8 @@ static void take_nav_snap(NavSnap *sn, HuiScreen active_screen, int mode_player,
     sn->sd_rec_cnt = g_data.series_detail.recommendations.count;
 
     if (active_screen == HUI_SCREEN_HOME) sn->screen_failed = (g_data.home_state < 0);
+    else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES)
+        sn->screen_failed = (g_data.cats_state < 0);
     else if (active_screen == HUI_SCREEN_COLLECTION_GRID) sn->screen_failed = (g_data.col_videos.failed && sn->col_count == 0);
     else if (active_screen == HUI_SCREEN_SEARCH) sn->screen_failed = (g_data.search_list.failed && sn->srch_count == 0);
     else if (active_screen == HUI_SCREEN_SERIES_DETAIL) sn->screen_failed = (g_data.series_detail.episodes.failed && sn->sd_ep_cnt == 0);
@@ -420,6 +519,7 @@ static void take_nav_snap(NavSnap *sn, HuiScreen active_screen, int mode_player,
 /* Console Mode: Aggressive Idle Prefetching after >320ms user stillness */
 static void run_idle_prefetch(HuiScreen active_screen, int home_stage_row,
                               const int home_col[HUI_MAX_HOME_ROWS],
+                              const BrowseTabUi *movies_ui, const BrowseTabUi *series_ui,
                               const NavSnap *sn, float col_scroll_y, float search_scroll_y,
                               int64_t now_ms) {
     char sum_ids[4][32];
@@ -439,6 +539,7 @@ static void run_idle_prefetch(HuiScreen active_screen, int home_stage_row,
             const CatalogList *src = NULL;
             if (rm->kind == 0) src = &g_data.cw;
             else if (rm->kind == 3) src = &g_data.hero;
+            else if (rm->kind == 4) src = &g_data.newly_added;
             else if (rm->kind == 1 && rm->group_idx >= 0 && rm->group_idx < g_data.home_group_count)
                 src = &g_data.home_groups[rm->group_idx].list;
 
@@ -465,6 +566,7 @@ static void run_idle_prefetch(HuiScreen active_screen, int home_stage_row,
             const CatalogList *src = NULL;
             if (rm->kind == 0) src = &g_data.cw;
             else if (rm->kind == 3) src = &g_data.hero;
+            else if (rm->kind == 4) src = &g_data.newly_added;
             else if (rm->kind == 1 && rm->group_idx >= 0 && rm->group_idx < g_data.home_group_count)
                 src = &g_data.home_groups[rm->group_idx].list;
             if (src && src->count > 0) {
@@ -482,6 +584,51 @@ static void run_idle_prefetch(HuiScreen active_screen, int home_stage_row,
         }
         pthread_mutex_unlock(&g_data.lock);
 
+        for (int i = 0; i < ucnt; i++) {
+            poster_cache_get_or_queue(urls[i], 1, now_ms, NULL, NULL, NULL, NULL);
+        }
+        for (int i = 0; i < sum_cnt; i++) {
+            api_trigger_summary_fetch(sum_ids[i]);
+        }
+    } else if ((active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) &&
+               sn->browse_rows > 0) {
+        const BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? series_ui : movies_ui;
+        char urls[64][512];
+        int ucnt = 0;
+        pthread_mutex_lock(&g_data.lock);
+        const BrowseTabData *tab = (active_screen == HUI_SCREEN_SERIES) ? &g_data.series_tab : &g_data.movies_tab;
+        int r_lo = bui->stage_row - 2;
+        int r_hi = bui->stage_row + 2;
+        if (r_lo < 0) r_lo = 0;
+        if (r_hi >= sn->browse_rows) r_hi = sn->browse_rows - 1;
+        for (int r = r_lo; r <= r_hi && ucnt < 64; r++) {
+            int ci = sn->browse_rmeta[r].group_idx;
+            if (ci < 0 || ci >= tab->row_count) continue;
+            const CatalogList *src = &tab->rows[ci].list;
+            int lim = src->count < 10 ? src->count : 10;
+            for (int c = 0; c < lim && ucnt < 64; c++) {
+                if (src->items[c].poster_url[0]) {
+                    snprintf(urls[ucnt++], sizeof(urls[0]), "%s", src->items[c].poster_url);
+                }
+            }
+        }
+        if (bui->stage_row >= 0 && bui->stage_row < sn->browse_rows) {
+            int ci = sn->browse_rmeta[bui->stage_row].group_idx;
+            if (ci >= 0 && ci < tab->row_count) {
+                const CatalogList *src = &tab->rows[ci].list;
+                int cur_c = bui->col[bui->stage_row];
+                static const int offsets[4] = { 1, -1, 2, -2 };
+                for (int oi = 0; oi < 4; oi++) {
+                    int nc = cur_c + offsets[oi];
+                    if (nc >= 0 && nc < src->count && src->items[nc].id[0]) {
+                        if (!api_summary_lookup_locked(&g_data, src->items[nc].id, NULL, NULL)) {
+                            snprintf(sum_ids[sum_cnt++], sizeof(sum_ids[0]), "%s", src->items[nc].id);
+                        }
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_data.lock);
         for (int i = 0; i < ucnt; i++) {
             poster_cache_get_or_queue(urls[i], 1, now_ms, NULL, NULL, NULL, NULL);
         }
@@ -656,7 +803,7 @@ int main(int argc, char *argv[]) {
 
     UiTween tb_pill_x, tb_set_k;
     UiNudge tb_nudge = {0}, home_nudge = {0};
-    ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(0, 0.0f).x);
+    ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(1, 0.0f).x);
     ui_tween_set(&tb_set_k, 0.0f);
 
     UiAmbient ui_ambient = {0};
@@ -677,6 +824,10 @@ int main(int argc, char *argv[]) {
     }
     ui_tween_set(&home_sy, 0.0f);
 
+    BrowseTabUi movies_ui, series_ui;
+    browse_tab_ui_init(&movies_ui);
+    browse_tab_ui_init(&series_ui);
+
     char pending_summary_id[32] = "";
     int64_t pending_summary_at_ms = 0;
 
@@ -691,12 +842,25 @@ int main(int argc, char *argv[]) {
     float sd_season_scroll_x = 0.0f, sd_staff_scroll_x = 0.0f, sd_rec_scroll_x = 0.0f, sd_scroll_y = 0.0f;
     CollectionMode col_mode = COLLECTION_MODE_NONE;
     char col_id[32] = "", col_title[128] = "";
+    int col_video_kind = 1;
+    CatalogSortMode col_sort_mode = SORT_ADDED_DESC;
     int col_sel = 0;
     float col_scroll_y = 0.0f;
+    int grid_zone = 0;    /* 0=grid cards, 1=header bar */
+    int grid_hdr_col = 0; /* 0=Back (right), 1=Sort (left) */
     int settings_sel = 0;
 
+    /* Shared Glass Sort Dropdown State */
+    int sort_dd_open = 0;
+    int sort_dd_sel = 0;
+    int sort_dd_context = 0; /* 0=View All Grid, 1=Movies/Series Row */
+    int sort_dd_row_idx = -1;
+    int sort_dd_video_kind = 1;
+    CatalogSortMode sort_dd_active = SORT_ADDED_DESC;
+    SDL_Rect sort_dd_anchor = { 48, 118, 300, 68 };
+
     /* Cached ViewBufs (only re-copy items when data_version changes) */
-    CachedView cv_hero = {0}, cv_cw = {0}, cv_grid = {0}, cv_search = {0}, cv_sd_recs = {0};
+    CachedView cv_hero = {0}, cv_cw = {0}, cv_newly = {0}, cv_grid = {0}, cv_search = {0}, cv_sd_recs = {0};
     CachedView cv_groups[MAX_HOME_GROUPS];
     memset(cv_groups, 0, sizeof(cv_groups));
     ViewBuf vb_franchises = {0}, vb_sd_eps = {0};
@@ -790,12 +954,14 @@ int main(int argc, char *argv[]) {
             tb_pending_screen = -1;
             if (active_screen != next_scr) {
                 if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
+                sort_dd_open = 0;
                 nav_stack_clear(&nav_stack);
                 active_screen = next_scr;
                 needs_redraw = 1;
             }
         }
-        if (!mode_player && active_screen == HUI_SCREEN_HOME &&
+        if (!mode_player &&
+            (active_screen == HUI_SCREEN_HOME || active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) &&
             pending_summary_at_ms > 0 && now_ms >= pending_summary_at_ms) {
             pending_summary_at_ms = 0;
             if (pending_summary_id[0]) api_trigger_summary_fetch(pending_summary_id);
@@ -823,11 +989,18 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        /* Lazy-load Categories & +-2 visible category rows for Movies/Series tabs */
+        if (!mode_player && (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES)) {
+            int cur_sr = (active_screen == HUI_SCREEN_SERIES) ? series_ui.stage_row : movies_ui.stage_row;
+            ensure_browse_tab_loaded(active_screen, cur_sr);
+        }
+
         /* Auto-load next infinite-scroll page when within 3 rows of end (Console Mode prefetch) */
         if (!mode_player) {
             int need_srch = 0, need_col = 0;
             pthread_mutex_lock(&g_data.lock);
-            if (active_screen == HUI_SCREEN_COLLECTION_GRID && col_mode == COLLECTION_MODE_GROUP) {
+            if (active_screen == HUI_SCREEN_COLLECTION_GRID &&
+                (col_mode == COLLECTION_MODE_GROUP || col_mode == COLLECTION_MODE_CATEGORY)) {
                 if (g_data.col_videos.count > 0 && !g_data.col_videos.loading &&
                     !g_data.col_videos.failed && g_data.col_videos.has_more) {
                     int total_rows = (g_data.col_videos.count + 4) / 5;
@@ -841,7 +1014,13 @@ int main(int argc, char *argv[]) {
                 }
             }
             pthread_mutex_unlock(&g_data.lock);
-            if (need_col && col_id[0]) api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 0, col_mode, col_id);
+            if (need_col && col_id[0]) {
+                if (col_mode == COLLECTION_MODE_CATEGORY) {
+                    api_trigger_category_grid_page(0, col_id, col_video_kind, col_sort_mode);
+                } else {
+                    api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 0, col_mode, col_id);
+                }
+            }
             if (need_srch) api_trigger_search_page(search_query, search_filter, 0);
         }
 
@@ -954,7 +1133,11 @@ int main(int argc, char *argv[]) {
             int want_activate = 0, want_nav_back = 0, want_open_rec_detail = 0, want_open_col = 0;
             CollectionMode req_col_mode = COLLECTION_MODE_NONE;
             char req_col_id[32] = "", req_col_title[128] = "";
+            int req_col_vk = 1;
+            CatalogSortMode req_col_sort = SORT_ADDED_DESC;
             int req_franchise_idx = -1;
+            int want_apply_sort = 0;
+            CatalogSortMode req_apply_sort_mode = SORT_ADDED_DESC;
             CatalogItem act_target;
             memset(&act_target, 0, sizeof(act_target));
             int want_ui_retry = 0, want_retry = 0, want_exit_player = 0;
@@ -966,17 +1149,33 @@ int main(int argc, char *argv[]) {
             HuiModel hui_hit;
             memset(&hui_hit, 0, sizeof(hui_hit));
             hui_hit.active_screen = active_screen;
-            hui_hit.home_row_count = nav.home_rows;
-            hui_hit.home_stage_row = home_stage_row;
-            for (int ri = 0; ri < nav.home_rows; ri++) {
-                hui_hit.home_rows[ri].count = nav.home_rmeta[ri].count;
-                hui_hit.home_rows[ri].has_more = nav.home_rmeta[ri].has_more;
-                hui_hit.home_row_uk[ri] = home_uk[ri].v;
-                hui_hit.home_row_fc[ri] = home_fc[ri].v;
-                hui_hit.home_row_scroll[ri] = home_sx[ri].v;
-                hui_hit.home_col[ri] = home_col[ri];
+            if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                hui_hit.home_row_count = nav.browse_rows;
+                hui_hit.home_stage_row = bui->stage_row;
+                for (int ri = 0; ri < nav.browse_rows && ri < HUI_MAX_HOME_ROWS; ri++) {
+                    hui_hit.home_rows[ri].count = nav.browse_rmeta[ri].count;
+                    hui_hit.home_rows[ri].has_more = nav.browse_rmeta[ri].has_more;
+                    hui_hit.home_rows[ri].has_sort = nav.browse_has_sort[ri];
+                    hui_hit.home_row_uk[ri] = bui->uk[ri].v;
+                    hui_hit.home_row_fc[ri] = bui->fc[ri].v;
+                    hui_hit.home_row_scroll[ri] = bui->sx[ri].v;
+                    hui_hit.home_col[ri] = bui->col[ri];
+                }
+                hui_hit.home_scroll_y = bui->sy.v;
+            } else {
+                hui_hit.home_row_count = nav.home_rows;
+                hui_hit.home_stage_row = home_stage_row;
+                for (int ri = 0; ri < nav.home_rows && ri < HUI_MAX_HOME_ROWS; ri++) {
+                    hui_hit.home_rows[ri].count = nav.home_rmeta[ri].count;
+                    hui_hit.home_rows[ri].has_more = nav.home_rmeta[ri].has_more;
+                    hui_hit.home_row_uk[ri] = home_uk[ri].v;
+                    hui_hit.home_row_fc[ri] = home_fc[ri].v;
+                    hui_hit.home_row_scroll[ri] = home_sx[ri].v;
+                    hui_hit.home_col[ri] = home_col[ri];
+                }
+                hui_hit.home_scroll_y = home_sy.v;
             }
-            hui_hit.home_scroll_y = home_sy.v;
             if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
                 hui_hit.grid_count = nav.col_count;
                 hui_hit.grid_scroll_y = col_scroll_y;
@@ -1061,6 +1260,9 @@ int main(int argc, char *argv[]) {
                             else if (util_pt_in(ev.motion.x, ev.motion.y, pui_timeline_hit_rect())) pui_zone = PUI_ZONE_TIMELINE;
                         }
                     }
+                } else if (sort_dd_open) {
+                    int dhit = hui_hit_test_sort_dropdown(sort_dd_anchor, ev.motion.x, ev.motion.y);
+                    if (dhit >= 0) sort_dd_sel = dhit;
                 } else if (active_screen == HUI_SCREEN_SERIES_DETAIL) {
                     if (util_pt_in(ev.motion.x, ev.motion.y, hui_sd_back_rect())) sd_zone = 0;
                     else if (util_pt_in(ev.motion.x, ev.motion.y, hui_sd_play_rect())) sd_zone = 1;
@@ -1089,10 +1291,11 @@ int main(int argc, char *argv[]) {
                     int sbh = hui_hit_test_sidebar(ev.motion.x, ev.motion.y, 0.0f);
                     if (sbh >= 0) {
                         int prev_sel = sidebar_sel, was_foc = sidebar_focused;
-                        sidebar_focused = 1; sidebar_sel = sbh; home_ptr_hold = 0;
-                        if (sbh < 2) {
+                        sidebar_focused = 1; sidebar_sel = sbh;
+                        home_ptr_hold = 0; movies_ui.ptr_hold = 0; series_ui.ptr_hold = 0;
+                        if (sbh >= 1 && sbh <= 3) {
                             float tx = (float)hui_sidebar_item_rect(sbh, 0.0f).x;
-                            if (!was_foc || prev_sel == 2) ui_tween_set(&tb_pill_x, tx);
+                            if (!was_foc || prev_sel < 1 || prev_sel > 3) ui_tween_set(&tb_pill_x, tx);
                             else ui_tween_to(&tb_pill_x, tx, 0.28f, UI_EASE_ROW);
                         }
                     } else if (ev.motion.y >= UF_CLIP_TOP) {
@@ -1106,9 +1309,26 @@ int main(int argc, char *argv[]) {
                                     else { home_ptr_hold = 1; home_ptr_row = hr; home_ptr_col = hc; }
                                 }
                             }
+                        } else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                            BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                            int hr = 0, hc = 0;
+                            if (hui_hit_test_home_row_card(&hui_hit, ev.motion.x, ev.motion.y, &hr, &hc)) {
+                                SDL_Rect hcr = hui_unfold_card_rect(&hui_hit, hr, hc);
+                                if (ui_ptr_check_settle(&ptr_ctrl, (active_screen == HUI_SCREEN_SERIES ? 200000 : 100000) + hr * 1024 + hc, hcr.x, hcr.y, now_ms)) {
+                                    if (hr == bui->stage_row) { bui->ptr_hold = 0; bui->col[hr] = hc; }
+                                    else { bui->ptr_hold = 1; bui->ptr_row = hr; bui->ptr_col = hc; }
+                                }
+                            }
                         } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
-                            int gh = hui_hit_test_browse_grid(&hui_hit, ev.motion.x, ev.motion.y);
-                            if (gh >= 0) col_sel = gh;
+                            if (util_pt_in(ev.motion.x, ev.motion.y, hui_grid_back_rect())) {
+                                grid_zone = 1; grid_hdr_col = 0;
+                            } else if (col_mode == COLLECTION_MODE_CATEGORY &&
+                                       util_pt_in(ev.motion.x, ev.motion.y, hui_grid_sort_rect())) {
+                                grid_zone = 1; grid_hdr_col = 1;
+                            } else {
+                                int gh = hui_hit_test_browse_grid(&hui_hit, ev.motion.x, ev.motion.y);
+                                if (gh >= 0) { grid_zone = 0; col_sel = gh; }
+                            }
                         } else if (active_screen == HUI_SCREEN_SEARCH) {
                             if (util_pt_in(ev.motion.x, ev.motion.y, hui_search_input_rect())) { search_zone = 0; search_sub_col = 0; }
                             else if (util_pt_in(ev.motion.x, ev.motion.y, hui_search_clear_rect())) { search_zone = 0; search_sub_col = 1; }
@@ -1151,7 +1371,10 @@ int main(int argc, char *argv[]) {
                 last_input_ms = now_ms;
                 needs_redraw = 1;
                 if (!mode_player) {
-                    if (active_screen == HUI_SCREEN_HOME && nav.home_rows > 0) {
+                    if (sort_dd_open) {
+                        if (ev.wheel.y < 0 && sort_dd_sel + 1 < SORT_MODE_COUNT) sort_dd_sel++;
+                        else if (ev.wheel.y > 0 && sort_dd_sel > 0) sort_dd_sel--;
+                    } else if (active_screen == HUI_SCREEN_HOME && nav.home_rows > 0) {
                         sidebar_focused = 0; home_ptr_hold = 0;
                         int next_row = home_stage_row;
                         if (ev.wheel.y < 0 && home_stage_row + 1 < nav.home_rows) next_row = home_stage_row + 1;
@@ -1159,6 +1382,16 @@ int main(int argc, char *argv[]) {
                         if (next_row != home_stage_row) {
                             home_col[next_row] = hui_unfold_carry_col(&hui_hit, home_stage_row, home_col[home_stage_row], next_row);
                             home_stage_row = next_row;
+                        }
+                    } else if ((active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) && nav.browse_rows > 0) {
+                        BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                        sidebar_focused = 0; bui->ptr_hold = 0;
+                        int next_row = bui->stage_row;
+                        if (ev.wheel.y < 0 && bui->stage_row + 1 < nav.browse_rows) next_row = bui->stage_row + 1;
+                        else if (ev.wheel.y > 0 && bui->stage_row > 0) next_row = bui->stage_row - 1;
+                        if (next_row != bui->stage_row) {
+                            bui->col[next_row] = hui_unfold_carry_col(&hui_hit, bui->stage_row, bui->col[bui->stage_row], next_row);
+                            bui->stage_row = next_row;
                         }
                     } else if (active_screen == HUI_SCREEN_SEARCH) {
                         if (search_ime_active) {
@@ -1172,6 +1405,7 @@ int main(int argc, char *argv[]) {
                             else if (ev.wheel.y > 0) { search_sel_idx -= 5; if (search_sel_idx < 0) search_sel_idx = 0; }
                         }
                     } else if (active_screen == HUI_SCREEN_COLLECTION_GRID && nav.col_count > 0) {
+                        grid_zone = 0;
                         if (ev.wheel.y < 0) { col_sel += 5; if (col_sel >= nav.col_count) col_sel = nav.col_count - 1; }
                         else if (ev.wheel.y > 0) { col_sel -= 5; if (col_sel < 0) col_sel = 0; }
                     } else if (active_screen == HUI_SCREEN_SERIES_DETAIL) {
@@ -1251,6 +1485,14 @@ int main(int argc, char *argv[]) {
                             video_toggle_pause();
                         }
                     }
+                } else if (sort_dd_open) {
+                    int dhit = hui_hit_test_sort_dropdown(sort_dd_anchor, ev.button.x, ev.button.y);
+                    if (dhit >= 0 && dhit < SORT_MODE_COUNT) {
+                        sort_dd_sel = dhit;
+                        want_apply_sort = 1;
+                        req_apply_sort_mode = (CatalogSortMode)dhit;
+                    }
+                    sort_dd_open = 0;
                 } else if (active_screen == HUI_SCREEN_SERIES_DETAIL) {
                     if (util_pt_in(ev.button.x, ev.button.y, hui_sd_back_rect())) want_nav_back = 1;
                     else if (util_pt_in(ev.button.x, ev.button.y, hui_sd_play_rect())) {
@@ -1319,17 +1561,16 @@ int main(int argc, char *argv[]) {
                     if (sbh >= 0) {
                         if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
                         tb_pending_screen = -1;
+                        sort_dd_open = 0;
                         nav_stack_clear(&nav_stack);
+                        HuiScreen next_scr = hui_sidebar_screen_for_index(sbh);
+                        if (sbh == 0 && active_screen == HUI_SCREEN_HOME) {
+                            home_stage_row = 0; home_col[0] = 0; home_ptr_hold = 0;
+                        }
                         sidebar_sel = sbh;
-                        active_screen = hui_sidebar_screen_for_index(sbh);
-                        sidebar_focused = 0; home_ptr_hold = 0;
-                        if (sbh < 2) ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(sbh, 0.0f).x);
-                    } else if (hui_hit_test_topbar_brand(ev.button.x, ev.button.y)) {
-                        if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
-                        tb_pending_screen = -1;
-                        nav_stack_clear(&nav_stack);
-                        sidebar_sel = 0; active_screen = HUI_SCREEN_HOME;
-                        sidebar_focused = 0; home_ptr_hold = 0;
+                        active_screen = next_scr;
+                        sidebar_focused = 0; home_ptr_hold = 0; movies_ui.ptr_hold = 0; series_ui.ptr_hold = 0;
+                        if (sbh >= 1 && sbh <= 3) ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(sbh, 0.0f).x);
                     } else if (nav.screen_failed && util_pt_in(ev.button.x, ev.button.y, hui_retry_btn_rect())) {
                         want_ui_retry = 1;
                     } else if (active_screen == HUI_SCREEN_HOME) {
@@ -1345,12 +1586,62 @@ int main(int argc, char *argv[]) {
                                                           req_col_title, sizeof(req_col_title));
                             pthread_mutex_unlock(&g_data.lock);
                         }
+                    } else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                        BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                        int vk = (active_screen == HUI_SCREEN_SERIES) ? 2 : 1;
+                        int hr = 0, hc = 0;
+                        if (hui_hit_test_home_row_card(&hui_hit, ev.button.x, ev.button.y, &hr, &hc) &&
+                            hr >= 0 && hr < nav.browse_rows) {
+                            bui->stage_row = hr;
+                            bui->col[hr] = hc;
+                            bui->ptr_hold = 0;
+                            const HomeRowMeta *rm = &nav.browse_rmeta[hr];
+                            int ci = rm->group_idx;
+                            int more_idx = rm->has_more ? rm->count : -1;
+                            int sort_idx = nav.browse_has_sort[hr] ? (rm->count + (rm->has_more ? 1 : 0)) : -1;
+                            if (hc == sort_idx && ci >= 0) {
+                                sort_dd_open = 1;
+                                sort_dd_context = 1;
+                                sort_dd_video_kind = vk;
+                                sort_dd_row_idx = ci;
+                                sort_dd_active = nav.browse_sort[hr];
+                                sort_dd_sel = (int)nav.browse_sort[hr];
+                                sort_dd_anchor = hui_unfold_card_rect(&hui_hit, hr, hc);
+                            } else {
+                                pthread_mutex_lock(&g_data.lock);
+                                const BrowseTabData *tab = (vk == 2) ? &g_data.series_tab : &g_data.movies_tab;
+                                if (ci >= 0 && ci < tab->row_count) {
+                                    const CategoryRowData *cr = &tab->rows[ci];
+                                    if (hc == more_idx && cr->id[0]) {
+                                        want_open_col = 1;
+                                        req_col_mode = COLLECTION_MODE_CATEGORY;
+                                        req_col_vk = vk;
+                                        req_col_sort = cr->sort;
+                                        snprintf(req_col_id, sizeof(req_col_id), "%s", cr->id);
+                                        snprintf(req_col_title, sizeof(req_col_title), "%s", cr->title);
+                                    } else if (hc >= 0 && hc < cr->list.count) {
+                                        act_target = cr->list.items[hc];
+                                        want_activate = 1;
+                                    }
+                                }
+                                pthread_mutex_unlock(&g_data.lock);
+                            }
+                        }
                     } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
-                        if (util_pt_in(ev.button.x, ev.button.y, hui_grid_back_rect())) want_nav_back = 1;
-                        else {
+                        if (util_pt_in(ev.button.x, ev.button.y, hui_grid_back_rect())) {
+                            grid_zone = 1; grid_hdr_col = 0; want_nav_back = 1;
+                        } else if (col_mode == COLLECTION_MODE_CATEGORY &&
+                                   util_pt_in(ev.button.x, ev.button.y, hui_grid_sort_rect())) {
+                            grid_zone = 1; grid_hdr_col = 1;
+                            sort_dd_open = 1;
+                            sort_dd_context = 0;
+                            sort_dd_active = col_sort_mode;
+                            sort_dd_sel = (int)col_sort_mode;
+                            sort_dd_anchor = hui_grid_sort_rect();
+                        } else {
                             int gh = hui_hit_test_browse_grid(&hui_hit, ev.button.x, ev.button.y);
                             if (gh >= 0) {
-                                col_sel = gh;
+                                grid_zone = 0; col_sel = gh;
                                 pthread_mutex_lock(&g_data.lock);
                                 if (gh < g_data.col_videos.count) { act_target = g_data.col_videos.items[gh]; want_activate = 1; }
                                 pthread_mutex_unlock(&g_data.lock);
@@ -1592,7 +1883,19 @@ int main(int argc, char *argv[]) {
                         }
                     }
 
-                    if (active_screen == HUI_SCREEN_SEARCH && search_ime_active) {
+                    if (sort_dd_open) {
+                        if (is_back || kc == SDLK_LEFT || kc == SDLK_RIGHT) {
+                            sort_dd_open = 0;
+                        } else if (kc == SDLK_UP) {
+                            if (sort_dd_sel > 0) sort_dd_sel--;
+                        } else if (kc == SDLK_DOWN) {
+                            if (sort_dd_sel + 1 < SORT_MODE_COUNT) sort_dd_sel++;
+                        } else if (is_ok_key(sc, kc)) {
+                            want_apply_sort = 1;
+                            req_apply_sort_mode = (CatalogSortMode)sort_dd_sel;
+                            sort_dd_open = 0;
+                        }
+                    } else if (active_screen == HUI_SCREEN_SEARCH && search_ime_active) {
                         if (kc == SDLK_BACKSPACE) {
                             utf8_pop_char(search_query);
                             search_editing[0] = '\0'; search_sel_idx = 0; search_scroll_y = 0.0f;
@@ -1609,7 +1912,6 @@ int main(int argc, char *argv[]) {
                             tb_pending_screen = -1;
                             if (active_screen != HUI_SCREEN_HOME) {
                                 active_screen = HUI_SCREEN_HOME; sidebar_sel = 0; sidebar_focused = 0;
-                                ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(0, 0.0f).x);
                             } else if (now_ms < exit_prompt_until_ms) {
                                 running = 0;
                             } else {
@@ -1618,20 +1920,27 @@ int main(int argc, char *argv[]) {
                             }
                         } else if (kc == SDLK_LEFT) {
                             if (sidebar_sel < HUI_SIDEBAR_COUNT - 1) {
+                                int prev_s = sidebar_sel;
                                 sidebar_sel++;
-                                if (sidebar_sel == 1) {
-                                    ui_tween_to(&tb_pill_x, (float)hui_sidebar_item_rect(1, 0.0f).x, 0.28f, UI_EASE_ROW);
-                                    tb_pending_screen = (int)HUI_SCREEN_SEARCH;
+                                if (sidebar_sel >= 1 && sidebar_sel <= 3) {
+                                    float tx = (float)hui_sidebar_item_rect(sidebar_sel, 0.0f).x;
+                                    if (prev_s == 0) ui_tween_set(&tb_pill_x, tx);
+                                    else ui_tween_to(&tb_pill_x, tx, 0.28f, UI_EASE_ROW);
+                                    tb_pending_screen = (int)hui_sidebar_screen_for_index(sidebar_sel);
                                     tb_switch_at_ms = now_ms + 150;
-                                } else tb_pending_screen = -1;
+                                } else {
+                                    tb_pending_screen = -1; /* Settings activates on OK or click */
+                                }
                             } else ui_nudge_trigger(&tb_nudge, -1.0f, 0.0f);
                         } else if (kc == SDLK_RIGHT) {
                             if (sidebar_sel > 0) {
-                                int from_set = (sidebar_sel == 2);
+                                int prev_s = sidebar_sel;
                                 sidebar_sel--;
-                                float tx = (float)hui_sidebar_item_rect(sidebar_sel, 0.0f).x;
-                                if (from_set) ui_tween_set(&tb_pill_x, tx);
-                                else ui_tween_to(&tb_pill_x, tx, 0.28f, UI_EASE_ROW);
+                                if (sidebar_sel >= 1 && sidebar_sel <= 3) {
+                                    float tx = (float)hui_sidebar_item_rect(sidebar_sel, 0.0f).x;
+                                    if (prev_s == 4) ui_tween_set(&tb_pill_x, tx);
+                                    else ui_tween_to(&tb_pill_x, tx, 0.28f, UI_EASE_ROW);
+                                }
                                 tb_pending_screen = (int)hui_sidebar_screen_for_index(sidebar_sel);
                                 tb_switch_at_ms = now_ms + 150;
                             } else ui_nudge_trigger(&tb_nudge, 1.0f, 0.0f);
@@ -1639,10 +1948,13 @@ int main(int argc, char *argv[]) {
                             ui_nudge_trigger(&tb_nudge, 0.0f, -0.7f);
                         } else if (kc == SDLK_DOWN || is_ok_key(sc, kc)) {
                             tb_pending_screen = -1;
-                            if (is_ok_key(sc, kc) || sidebar_sel == 0 || sidebar_sel == 1) {
+                            if (is_ok_key(sc, kc) || sidebar_sel <= 3) {
                                 HuiScreen next_scr = hui_sidebar_screen_for_index(sidebar_sel);
-                                if (active_screen != next_scr) {
+                                if (is_ok_key(sc, kc) && sidebar_sel == 0 && active_screen == HUI_SCREEN_HOME) {
+                                    home_stage_row = 0; home_col[0] = 0; home_ptr_hold = 0;
+                                } else if (active_screen != next_scr) {
                                     if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
+                                    sort_dd_open = 0;
                                     nav_stack_clear(&nav_stack);
                                     active_screen = next_scr;
                                 }
@@ -1663,7 +1975,6 @@ int main(int argc, char *argv[]) {
                             ? (nav.home_rmeta[home_stage_row].count + nav.home_rmeta[home_stage_row].has_more) : 0;
                         if (is_back) {
                             home_ptr_hold = 0; sidebar_focused = 1; sidebar_sel = 0;
-                            ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(0, 0.0f).x);
                         } else if (kc == SDLK_UP) {
                             if (home_stage_row > 0) {
                                 int nr = home_stage_row - 1;
@@ -1671,7 +1982,6 @@ int main(int argc, char *argv[]) {
                                 home_stage_row = nr;
                             } else {
                                 sidebar_focused = 1; sidebar_sel = 0;
-                                ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(0, 0.0f).x);
                             }
                         } else if (kc == SDLK_DOWN) {
                             if (home_stage_row + 1 < nav.home_rows) {
@@ -1702,30 +2012,145 @@ int main(int argc, char *argv[]) {
                                 pthread_mutex_unlock(&g_data.lock);
                             }
                         }
+                    } else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                        BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                        int vk = (active_screen == HUI_SCREEN_SERIES) ? 2 : 1;
+                        int tb_idx = (active_screen == HUI_SCREEN_SERIES) ? 2 : 1;
+                        if (is_arrow && bui->ptr_hold) {
+                            if (bui->ptr_row >= 0 && bui->ptr_row < nav.browse_rows) {
+                                bui->stage_row = bui->ptr_row;
+                                bui->col[bui->stage_row] = bui->ptr_col;
+                            }
+                            bui->ptr_hold = 0;
+                        }
+                        int cur_rc = (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows)
+                            ? (nav.browse_rmeta[bui->stage_row].count +
+                               nav.browse_rmeta[bui->stage_row].has_more +
+                               nav.browse_has_sort[bui->stage_row]) : 0;
+                        if (is_back) {
+                            bui->ptr_hold = 0; sidebar_focused = 1; sidebar_sel = tb_idx;
+                            ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(tb_idx, 0.0f).x);
+                        } else if (kc == SDLK_UP) {
+                            if (bui->stage_row > 0) {
+                                int nr = bui->stage_row - 1;
+                                bui->col[nr] = hui_unfold_carry_col(&hui_hit, bui->stage_row, bui->col[bui->stage_row], nr);
+                                bui->stage_row = nr;
+                            } else {
+                                sidebar_focused = 1; sidebar_sel = tb_idx;
+                                ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(tb_idx, 0.0f).x);
+                            }
+                        } else if (kc == SDLK_DOWN) {
+                            if (bui->stage_row + 1 < nav.browse_rows) {
+                                int nr = bui->stage_row + 1;
+                                bui->col[nr] = hui_unfold_carry_col(&hui_hit, bui->stage_row, bui->col[bui->stage_row], nr);
+                                bui->stage_row = nr;
+                            } else ui_nudge_trigger(&bui->nudge, 0.0f, 1.0f);
+                        } else if (kc == SDLK_LEFT) {
+                            if (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows && bui->col[bui->stage_row] + 1 < cur_rc)
+                                bui->col[bui->stage_row]++;
+                            else ui_nudge_trigger(&bui->nudge, -1.0f, 0.0f);
+                        } else if (kc == SDLK_RIGHT) {
+                            if (bui->stage_row >= 0 && bui->stage_row < nav.browse_rows && bui->col[bui->stage_row] > 0)
+                                bui->col[bui->stage_row]--;
+                            else ui_nudge_trigger(&bui->nudge, 1.0f, 0.0f);
+                        } else if (is_ok_key(sc, kc) || (int)kc == 415) {
+                            int act_r = bui->ptr_hold ? bui->ptr_row : bui->stage_row;
+                            int act_c = bui->ptr_hold ? bui->ptr_col
+                                : ((act_r >= 0 && act_r < MAX_BROWSE_CATS) ? bui->col[act_r] : 0);
+                            bui->ptr_hold = 0;
+                            if (act_r >= 0 && act_r < nav.browse_rows) {
+                                const HomeRowMeta *rm = &nav.browse_rmeta[act_r];
+                                int ci = rm->group_idx;
+                                int more_idx = rm->has_more ? rm->count : -1;
+                                int sort_idx = nav.browse_has_sort[act_r] ? (rm->count + (rm->has_more ? 1 : 0)) : -1;
+                                if (act_c == sort_idx && ci >= 0) {
+                                    sort_dd_open = 1;
+                                    sort_dd_context = 1;
+                                    sort_dd_video_kind = vk;
+                                    sort_dd_row_idx = ci;
+                                    sort_dd_active = nav.browse_sort[act_r];
+                                    sort_dd_sel = (int)nav.browse_sort[act_r];
+                                    sort_dd_anchor = hui_unfold_card_rect(&hui_hit, act_r, act_c);
+                                } else {
+                                    pthread_mutex_lock(&g_data.lock);
+                                    const BrowseTabData *tab = (vk == 2) ? &g_data.series_tab : &g_data.movies_tab;
+                                    if (ci >= 0 && ci < tab->row_count) {
+                                        const CategoryRowData *cr = &tab->rows[ci];
+                                        if (act_c == more_idx && cr->id[0]) {
+                                            want_open_col = 1;
+                                            req_col_mode = COLLECTION_MODE_CATEGORY;
+                                            req_col_vk = vk;
+                                            req_col_sort = cr->sort;
+                                            snprintf(req_col_id, sizeof(req_col_id), "%s", cr->id);
+                                            snprintf(req_col_title, sizeof(req_col_title), "%s", cr->title);
+                                        } else if (act_c >= 0 && act_c < cr->list.count) {
+                                            act_target = cr->list.items[act_c];
+                                            want_activate = 1;
+                                        }
+                                    }
+                                    pthread_mutex_unlock(&g_data.lock);
+                                }
+                            }
+                        }
                     } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
-                        if (is_back) want_nav_back = 1;
-                        else if (kc == SDLK_UP) {
-                            if (col_sel >= 5) col_sel -= 5;
-                            else { sidebar_focused = 1; sidebar_sel = 0; ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(0, 0.0f).x); }
-                        } else if (kc == SDLK_DOWN && nav.col_count > 0) {
-                            col_sel = (col_sel + 5 < nav.col_count) ? (col_sel + 5) : (nav.col_count - 1);
-                        } else if (kc == SDLK_LEFT && (col_sel % 5) > 0) col_sel--;
-                        else if (kc == SDLK_RIGHT && col_sel + 1 < nav.col_count) col_sel++;
-                        else if ((is_ok_key(sc, kc) || (int)kc == 415) && col_sel >= 0 && col_sel < nav.col_count) {
-                            pthread_mutex_lock(&g_data.lock);
-                            if (col_sel < g_data.col_videos.count) { act_target = g_data.col_videos.items[col_sel]; want_activate = 1; }
-                            pthread_mutex_unlock(&g_data.lock);
+                        int show_sort = (col_mode == COLLECTION_MODE_CATEGORY);
+                        if (is_back) {
+                            want_nav_back = 1;
+                        } else if (show_sort && (sc == WEBOS_SCANCODE_YELLOW || kc == SDLK_q)) {
+                            grid_zone = 1; grid_hdr_col = 1;
+                            sort_dd_open = 1;
+                            sort_dd_context = 0;
+                            sort_dd_active = col_sort_mode;
+                            sort_dd_sel = (int)col_sort_mode;
+                            sort_dd_anchor = hui_grid_sort_rect();
+                        } else if (grid_zone == 1) {
+                            if (kc == SDLK_UP) {
+                                int tb_idx = show_sort ? (col_video_kind == 2 ? 2 : 1) : 0;
+                                sidebar_focused = 1; sidebar_sel = tb_idx;
+                                if (tb_idx >= 1 && tb_idx <= 3) ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(tb_idx, 0.0f).x);
+                            } else if (kc == SDLK_DOWN && nav.col_count > 0) {
+                                grid_zone = 0;
+                            } else if (kc == SDLK_LEFT) {
+                                if (show_sort && grid_hdr_col == 0) grid_hdr_col = 1;
+                            } else if (kc == SDLK_RIGHT) {
+                                if (grid_hdr_col == 1) grid_hdr_col = 0;
+                            } else if (is_ok_key(sc, kc)) {
+                                if (grid_hdr_col == 0) {
+                                    want_nav_back = 1;
+                                } else if (show_sort && grid_hdr_col == 1) {
+                                    sort_dd_open = 1;
+                                    sort_dd_context = 0;
+                                    sort_dd_active = col_sort_mode;
+                                    sort_dd_sel = (int)col_sort_mode;
+                                    sort_dd_anchor = hui_grid_sort_rect();
+                                }
+                            }
+                        } else {
+                            if (kc == SDLK_UP) {
+                                if (col_sel >= 5) col_sel -= 5;
+                                else { grid_zone = 1; grid_hdr_col = show_sort ? 1 : 0; }
+                            } else if (kc == SDLK_DOWN && nav.col_count > 0) {
+                                col_sel = (col_sel + 5 < nav.col_count) ? (col_sel + 5) : (nav.col_count - 1);
+                            } else if (kc == SDLK_LEFT && (col_sel % 5) < 4 && col_sel + 1 < nav.col_count) {
+                                col_sel++;
+                            } else if (kc == SDLK_RIGHT && (col_sel % 5) > 0) {
+                                col_sel--;
+                            } else if ((is_ok_key(sc, kc) || (int)kc == 415) && col_sel >= 0 && col_sel < nav.col_count) {
+                                pthread_mutex_lock(&g_data.lock);
+                                if (col_sel < g_data.col_videos.count) { act_target = g_data.col_videos.items[col_sel]; want_activate = 1; }
+                                pthread_mutex_unlock(&g_data.lock);
+                            }
                         }
                     } else if (active_screen == HUI_SCREEN_SEARCH) {
                         if (is_back) {
-                            sidebar_focused = 1; sidebar_sel = 1;
-                            ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(1, 0.0f).x);
+                            sidebar_focused = 1; sidebar_sel = 3;
+                            ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(3, 0.0f).x);
                         } else if (kc == SDLK_UP) {
                             if (search_zone == 2) {
                                 if (search_sel_idx >= 5) search_sel_idx -= 5;
                                 else { search_zone = 1; search_sub_col = (int)search_filter; }
                             } else if (search_zone == 1) { search_zone = 0; search_sub_col = 0; }
-                            else { sidebar_focused = 1; sidebar_sel = 1; ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(1, 0.0f).x); }
+                            else { sidebar_focused = 1; sidebar_sel = 3; ui_tween_set(&tb_pill_x, (float)hui_sidebar_item_rect(3, 0.0f).x); }
                         } else if (kc == SDLK_DOWN) {
                             if (search_zone == 0) { search_zone = 1; search_sub_col = (int)search_filter; }
                             else if (search_zone == 1 && nav.srch_count > 0) { search_zone = 2; if (search_sel_idx >= nav.srch_count) search_sel_idx = 0; }
@@ -1735,11 +2160,11 @@ int main(int argc, char *argv[]) {
                         } else if (kc == SDLK_LEFT) {
                             if (search_zone == 0 && search_sub_col == 0) search_sub_col = 1;
                             else if (search_zone == 1 && search_sub_col > 0) search_sub_col--;
-                            else if (search_zone == 2 && (search_sel_idx % 5) > 0) search_sel_idx--;
+                            else if (search_zone == 2 && (search_sel_idx % 5) < 4 && search_sel_idx + 1 < nav.srch_count) search_sel_idx++;
                         } else if (kc == SDLK_RIGHT) {
                             if (search_zone == 0 && search_sub_col == 1) search_sub_col = 0;
                             else if (search_zone == 1 && search_sub_col < 2) search_sub_col++;
-                            else if (search_zone == 2 && search_sel_idx + 1 < nav.srch_count) search_sel_idx++;
+                            else if (search_zone == 2 && (search_sel_idx % 5) > 0) search_sel_idx--;
                         } else if (is_ok_key(sc, kc)) {
                             if (search_zone == 0) {
                                 if (search_sub_col == 0) {
@@ -1762,10 +2187,10 @@ int main(int argc, char *argv[]) {
                             }
                         }
                     } else if (active_screen == HUI_SCREEN_SETTINGS) {
-                        if (is_back) { sidebar_focused = 1; sidebar_sel = 2; }
+                        if (is_back) { sidebar_focused = 1; sidebar_sel = 4; }
                         else if (kc == SDLK_UP) {
                             if (settings_sel > 0) settings_sel--;
-                            else { sidebar_focused = 1; sidebar_sel = 2; }
+                            else { sidebar_focused = 1; sidebar_sel = 4; }
                         } else if (kc == SDLK_DOWN && settings_sel < 2) settings_sel++;
                         else if (is_ok_key(sc, kc)) {
                             if (settings_sel == 0) { g_subs.font_size_level = (g_subs.font_size_level + 1) % 3; settings_set_sub_size_level(g_subs.font_size_level); }
@@ -1827,8 +2252,8 @@ int main(int argc, char *argv[]) {
                                     sd_ep_sel = 0; sd_scroll_y = 0.0f;
                                 }
                                 pthread_mutex_unlock(&g_data.lock);
-                            } else if (sd_zone == 4 && (sd_ep_sel % 4) > 0) sd_ep_sel--;
-                            else if (sd_zone == 5 && sd_rec_sel > 0) sd_rec_sel--;
+                            } else if (sd_zone == 4 && (sd_ep_sel % 4) < 3 && sd_ep_sel + 1 < nav.sd_ep_cnt) sd_ep_sel++;
+                            else if (sd_zone == 5 && sd_rec_sel + 1 < nav.sd_rec_cnt) sd_rec_sel++;
                         } else if (kc == SDLK_RIGHT) {
                             if (sd_zone == 0) sd_zone = 1;
                             else if (sd_zone == 2 && sd_staff_sel > 0) sd_staff_sel--;
@@ -1841,8 +2266,8 @@ int main(int argc, char *argv[]) {
                                     sd_ep_sel = 0; sd_scroll_y = 0.0f;
                                 }
                                 pthread_mutex_unlock(&g_data.lock);
-                            } else if (sd_zone == 4 && sd_ep_sel + 1 < nav.sd_ep_cnt) sd_ep_sel++;
-                            else if (sd_zone == 5 && sd_rec_sel + 1 < nav.sd_rec_cnt) sd_rec_sel++;
+                            } else if (sd_zone == 4 && (sd_ep_sel % 4) > 0) sd_ep_sel--;
+                            else if (sd_zone == 5 && sd_rec_sel > 0) sd_rec_sel--;
                         } else if (is_ok_key(sc, kc) || (int)kc == 415) {
                             if (sd_zone == 0) want_nav_back = 1;
                             else if (sd_zone == 1) {
@@ -1881,6 +2306,21 @@ int main(int argc, char *argv[]) {
             }
 
             /* Execute Event-Triggered Actions */
+            if (!mode_player && want_apply_sort) {
+                if (sort_dd_context == 0) {
+                    /* View All grid re-sort */
+                    col_sort_mode = req_apply_sort_mode;
+                    col_sel = 0;
+                    col_scroll_y = 0.0f;
+                    if (col_id[0]) {
+                        api_trigger_category_grid_page(1, col_id, col_video_kind, col_sort_mode);
+                    }
+                } else if (sort_dd_context == 1 && sort_dd_row_idx >= 0) {
+                    /* In-place category row re-sort (stay on Movies/Series tab) */
+                    api_trigger_category_row_load(sort_dd_video_kind, sort_dd_row_idx, req_apply_sort_mode);
+                }
+            }
+
             if (mode_player && want_exit_player) {
                 save_active_progress_meta(playing_id, playing_title, playing_poster, playing_year, playing_kind);
                 video_stop();
@@ -2098,9 +2538,15 @@ int main(int argc, char *argv[]) {
 
             if (want_ui_retry && !mode_player) {
                 if (active_screen == HUI_SCREEN_HOME) api_trigger_home_load();
-                else if (active_screen == HUI_SCREEN_COLLECTION_GRID && col_id[0])
-                    api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 1, col_mode, col_id);
-                else if (active_screen == HUI_SCREEN_SEARCH && search_query[0])
+                else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES)
+                    api_trigger_categories_load();
+                else if (active_screen == HUI_SCREEN_COLLECTION_GRID && col_id[0]) {
+                    if (col_mode == COLLECTION_MODE_CATEGORY) {
+                        api_trigger_category_grid_page(1, col_id, col_video_kind, col_sort_mode);
+                    } else {
+                        api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 1, col_mode, col_id);
+                    }
+                } else if (active_screen == HUI_SCREEN_SEARCH && search_query[0])
                     api_trigger_search_page(search_query, search_filter, 1);
                 else if (active_screen == HUI_SCREEN_SERIES_DETAIL) {
                     CatalogItem s_copy;
@@ -2129,13 +2575,22 @@ int main(int argc, char *argv[]) {
                 cur.col_mode = (int)col_mode;
                 snprintf(cur.col_id, sizeof(cur.col_id), "%s", col_id);
                 snprintf(cur.col_title, sizeof(cur.col_title), "%s", col_title);
+                cur.col_video_kind = col_video_kind;
+                cur.col_sort_mode = (int)col_sort_mode;
                 cur.col_sel = col_sel; cur.col_scroll_y = col_scroll_y;
-                cur.home_focus_row = home_stage_row; cur.home_scroll_y = home_sy.v;
+                if (active_screen == HUI_SCREEN_MOVIES) {
+                    cur.home_focus_row = movies_ui.stage_row; cur.home_scroll_y = movies_ui.sy.v;
+                } else if (active_screen == HUI_SCREEN_SERIES) {
+                    cur.home_focus_row = series_ui.stage_row; cur.home_scroll_y = series_ui.sy.v;
+                } else {
+                    cur.home_focus_row = home_stage_row; cur.home_scroll_y = home_sy.v;
+                }
                 cur.search_zone = search_zone; cur.search_sel = search_sel_idx;
                 nav_stack_push(&nav_stack, &cur);
             }
 
             if (want_open_rec_detail && !mode_player && act_target.id[0]) {
+                sort_dd_open = 0;
                 active_screen = HUI_SCREEN_SERIES_DETAIL; sidebar_focused = 0;
                 sd_zone = 1; sd_ep_sel = 0; sd_staff_sel = 0; sd_rec_sel = 0;
                 sd_season_scroll_x = 0.0f; sd_staff_scroll_x = 0.0f; sd_rec_scroll_x = 0.0f; sd_scroll_y = 0.0f;
@@ -2144,10 +2599,14 @@ int main(int argc, char *argv[]) {
 
             if (want_open_col && !mode_player && req_col_id[0]) {
                 if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
+                sort_dd_open = 0;
                 col_mode = req_col_mode;
                 snprintf(col_id, sizeof(col_id), "%s", req_col_id);
                 snprintf(col_title, sizeof(col_title), "%s", req_col_title);
+                col_video_kind = req_col_vk;
+                col_sort_mode = req_col_sort;
                 col_sel = 0; col_scroll_y = 0.0f;
+                grid_zone = 0; grid_hdr_col = 0;
                 active_screen = HUI_SCREEN_COLLECTION_GRID; sidebar_focused = 0;
 
                 int used_inline = 0;
@@ -2171,10 +2630,17 @@ int main(int argc, char *argv[]) {
                     }
                     pthread_mutex_unlock(&g_data.lock);
                 }
-                if (!used_inline) api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 1, col_mode, col_id);
+                if (!used_inline) {
+                    if (col_mode == COLLECTION_MODE_CATEGORY) {
+                        api_trigger_category_grid_page(1, col_id, col_video_kind, col_sort_mode);
+                    } else {
+                        api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 1, col_mode, col_id);
+                    }
+                }
             }
 
             if (want_nav_back && !mode_player) {
+                sort_dd_open = 0;
                 NavStackEntry prev;
                 if (nav_stack_pop(&nav_stack, &prev)) {
                     active_screen = (HuiScreen)prev.screen; sidebar_focused = 0;
@@ -2192,7 +2658,11 @@ int main(int argc, char *argv[]) {
                         col_mode = (CollectionMode)prev.col_mode;
                         snprintf(col_id, sizeof(col_id), "%s", prev.col_id);
                         snprintf(col_title, sizeof(col_title), "%s", prev.col_title);
+                        col_video_kind = (prev.col_video_kind == 2) ? 2 : 1;
+                        col_sort_mode = (prev.col_sort_mode >= 0 && prev.col_sort_mode < SORT_MODE_COUNT)
+                            ? (CatalogSortMode)prev.col_sort_mode : SORT_ADDED_DESC;
                         col_sel = prev.col_sel; col_scroll_y = prev.col_scroll_y;
+                        grid_zone = 0; grid_hdr_col = 0;
                         int reused = 0;
                         if (col_mode == COLLECTION_MODE_FRANCHISE) {
                             pthread_mutex_lock(&g_data.lock);
@@ -2210,7 +2680,19 @@ int main(int argc, char *argv[]) {
                             }
                             pthread_mutex_unlock(&g_data.lock);
                         }
-                        if (!reused) api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 1, col_mode, col_id);
+                        if (!reused) {
+                            if (col_mode == COLLECTION_MODE_CATEGORY) {
+                                api_trigger_category_grid_page(1, col_id, col_video_kind, col_sort_mode);
+                            } else {
+                                api_trigger_browse_page(HUI_SCREEN_COLLECTION_GRID, 1, col_mode, col_id);
+                            }
+                        }
+                    } else if (active_screen == HUI_SCREEN_MOVIES) {
+                        movies_ui.stage_row = prev.home_focus_row; movies_ui.ptr_hold = 0;
+                        ui_tween_set(&movies_ui.sy, prev.home_scroll_y);
+                    } else if (active_screen == HUI_SCREEN_SERIES) {
+                        series_ui.stage_row = prev.home_focus_row; series_ui.ptr_hold = 0;
+                        ui_tween_set(&series_ui.sy, prev.home_scroll_y);
                     } else {
                         home_stage_row = prev.home_focus_row; home_ptr_hold = 0;
                         ui_tween_set(&home_sy, prev.home_scroll_y);
@@ -2228,6 +2710,7 @@ int main(int argc, char *argv[]) {
 
             if (want_activate && !mode_player && act_target.id[0]) {
                 if (search_ime_active) { SDL_StopTextInput(); search_ime_active = 0; search_editing[0] = '\0'; }
+                sort_dd_open = 0;
                 if (active_screen != HUI_SCREEN_SERIES_DETAIL) {
                     active_screen = HUI_SCREEN_SERIES_DETAIL; sidebar_focused = 0;
                     sd_zone = 1; sd_ep_sel = 0; sd_staff_sel = 0; sd_rec_sel = 0;
@@ -2240,7 +2723,7 @@ int main(int argc, char *argv[]) {
             }
 
             /* Refresh NavSnap if a state-changing screen transition happened inside multi-event burst */
-            if (want_nav_back || want_open_col || want_open_rec_detail || want_activate || want_exit_player) {
+            if (want_nav_back || want_open_col || want_open_rec_detail || want_activate || want_exit_player || want_apply_sort) {
                 take_nav_snap(&nav, active_screen, mode_player,
                               playing_is_series_ep, playing_series_id,
                               playing_season_num, playing_episode_num);
@@ -2328,7 +2811,7 @@ int main(int argc, char *argv[]) {
             }
             if (!mode_player && is_still && (now_ms - last_idle_prefetch_ms) >= 350) {
                 last_idle_prefetch_ms = now_ms;
-                run_idle_prefetch(active_screen, home_stage_row, home_col, &nav,
+                run_idle_prefetch(active_screen, home_stage_row, home_col, &movies_ui, &series_ui, &nav,
                                   col_scroll_y, search_scroll_y, now_ms);
             }
         }
@@ -2660,11 +3143,13 @@ int main(int argc, char *argv[]) {
 
             anim_on |= ui_tween_tick(&tb_pill_x, dt);
             ui_tween_to(&tb_set_k,
-                        ((sidebar_focused && sidebar_sel == 2) || active_screen == HUI_SCREEN_SETTINGS) ? 1.0f : 0.0f,
+                        ((sidebar_focused && sidebar_sel == 4) || active_screen == HUI_SCREEN_SETTINGS) ? 1.0f : 0.0f,
                         0.22f, UI_EASE_OUT);
             anim_on |= ui_tween_tick(&tb_set_k, dt);
             anim_on |= ui_nudge_tick(&tb_nudge, dt);
             anim_on |= ui_nudge_tick(&home_nudge, dt);
+            anim_on |= ui_nudge_tick(&movies_ui.nudge, dt);
+            anim_on |= ui_nudge_tick(&series_ui.nudge, dt);
 
             HuiModel hm;
             memset(&hm, 0, sizeof(hm));
@@ -2683,6 +3168,7 @@ int main(int argc, char *argv[]) {
             StaffMember sd_staff_snap[MAX_STAFF_MEMBERS];
             int sd_staff_cnt = 0;
             char group_titles[MAX_HOME_GROUPS][128];
+            char cat_titles[MAX_BROWSE_CATS][128];
             CatalogItem sd_series_snap;
             memset(&sd_series_snap, 0, sizeof(sd_series_snap));
             int sd_seasons_snap[MAX_SERIES_SEASONS];
@@ -2692,8 +3178,8 @@ int main(int argc, char *argv[]) {
             HuiCardView *active_story_view = NULL;
             int active_unfold_has_summary = 0;
 
-            /* Track visible ranges per Home row so poster binding runs OUTSIDE g_data.lock */
-            struct { ViewBuf *vb; int vlo; int vhi; int foc; int prio; } home_bind[HUI_MAX_HOME_ROWS];
+            /* Track visible ranges per Unfold row so poster binding runs OUTSIDE g_data.lock */
+            struct { ViewBuf *vb; int row_idx; int vlo; int vhi; int foc; int prio; } home_bind[HUI_MAX_HOME_ROWS];
             int home_bind_n = 0;
             HuiCardView *home_row_views_w[HUI_MAX_HOME_ROWS];
             memset(home_row_views_w, 0, sizeof(home_row_views_w));
@@ -2717,8 +3203,8 @@ int main(int argc, char *argv[]) {
                     int vis = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
                     int vlo = 999999, vhi = -1;
                     calc_home_row_vis_range(vis, rcount == home_stage_row, home_sx[rcount].v, home_col[rcount], n, &vlo, &vhi);
-                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &cv_cw.vb, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
-                    hm.home_rows[rcount] = (HuiRowView){ "متابعة المشاهدة", cv_cw.vb.views, n, 1, 0 };
+                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &cv_cw.vb, rcount, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
+                    hm.home_rows[rcount] = (HuiRowView){ "متابعة المشاهدة", cv_cw.vb.views, n, 1, 0, 0, NULL, 0 };
                     home_row_views_w[rcount] = cv_cw.vb.views;
                     rcount++;
                 }
@@ -2727,9 +3213,19 @@ int main(int argc, char *argv[]) {
                     int vis = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
                     int vlo = 999999, vhi = -1;
                     calc_home_row_vis_range(vis, rcount == home_stage_row, home_sx[rcount].v, home_col[rcount], n, &vlo, &vhi);
-                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &cv_hero.vb, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
-                    hm.home_rows[rcount] = (HuiRowView){ "أحدث الأعمال", cv_hero.vb.views, n, 0, 0 };
+                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &cv_hero.vb, rcount, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
+                    hm.home_rows[rcount] = (HuiRowView){ "أحدث الأعمال", cv_hero.vb.views, n, 0, 0, 0, NULL, 0 };
                     home_row_views_w[rcount] = cv_hero.vb.views;
+                    rcount++;
+                }
+                if (g_data.newly_added.count > 0 && rcount < HUI_MAX_HOME_ROWS) {
+                    int n = sync_cached_view_locked(&cv_newly, &g_data.newly_added, cur_data_ver, cur_prog_gen, 0);
+                    int vis = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
+                    int vlo = 999999, vhi = -1;
+                    calc_home_row_vis_range(vis, rcount == home_stage_row, home_sx[rcount].v, home_col[rcount], n, &vlo, &vhi);
+                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &cv_newly.vb, rcount, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
+                    hm.home_rows[rcount] = (HuiRowView){ "الإصدارات الجديدة", cv_newly.vb.views, n, 0, 0, 0, NULL, 0 };
+                    home_row_views_w[rcount] = cv_newly.vb.views;
                     rcount++;
                 }
                 for (int gi = 0; gi < g_data.home_group_count && rcount < HUI_MAX_HOME_ROWS; gi++) {
@@ -2739,9 +3235,9 @@ int main(int argc, char *argv[]) {
                     int vis = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
                     int vlo = 999999, vhi = -1;
                     calc_home_row_vis_range(vis, rcount == home_stage_row, home_sx[rcount].v, home_col[rcount], n, &vlo, &vhi);
-                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &cv_groups[gi].vb, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
+                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &cv_groups[gi].vb, rcount, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
                     int hmore = (g_data.home_groups[gi].has_pagination && g_data.home_groups[gi].id[0]) ? 1 : 0;
-                    hm.home_rows[rcount] = (HuiRowView){ group_titles[gi], cv_groups[gi].vb.views, n, 0, hmore };
+                    hm.home_rows[rcount] = (HuiRowView){ group_titles[gi], cv_groups[gi].vb.views, n, 0, hmore, 0, NULL, 0 };
                     home_row_views_w[rcount] = cv_groups[gi].vb.views;
                     rcount++;
                 }
@@ -2763,8 +3259,8 @@ int main(int argc, char *argv[]) {
                     int vis = (rcount >= home_stage_row - 1 && rcount <= home_stage_row + 2);
                     int vlo = 999999, vhi = -1;
                     calc_home_row_vis_range(vis, rcount == home_stage_row, home_sx[rcount].v, home_col[rcount], n, &vlo, &vhi);
-                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &vb_franchises, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
-                    hm.home_rows[rcount] = (HuiRowView){ "السلاسل والمجموعات", vb_franchises.views, n, 0, 0 };
+                    home_bind[home_bind_n++] = (typeof(home_bind[0])){ &vb_franchises, rcount, vlo, vhi, (rcount == home_stage_row) ? home_col[rcount] : -1, (rcount <= home_stage_row + 1 && rcount >= home_stage_row) ? 2 : 1 };
+                    hm.home_rows[rcount] = (HuiRowView){ "السلاسل والمجموعات", vb_franchises.views, n, 0, 0, 0, NULL, 0 };
                     home_row_views_w[rcount] = vb_franchises.views;
                     rcount++;
                 }
@@ -2787,6 +3283,59 @@ int main(int argc, char *argv[]) {
                         }
                     }
                 }
+            } else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                const BrowseTabData *tab = (active_screen == HUI_SCREEN_SERIES) ? &g_data.series_tab : &g_data.movies_tab;
+                hm.home_loading = (g_data.cats_state == 0);
+                hm.home_failed = (g_data.cats_state < 0);
+                snprintf(herr, sizeof(herr), "%s", g_data.cats_error);
+                hm.home_error = herr;
+
+                int rcount = 0;
+                for (int ci = 0; ci < tab->row_count && rcount < HUI_MAX_HOME_ROWS; ci++) {
+                    const CategoryRowData *cr = &tab->rows[ci];
+                    if (cr->loaded && !cr->loading && cr->list.count == 0) continue;
+                    snprintf(cat_titles[ci], sizeof(cat_titles[ci]), "%s", cr->title);
+                    int n = sync_cached_view_locked(&bui->cv_rows[ci], &cr->list, cur_data_ver, cur_prog_gen, 0);
+                    if (n > 0) {
+                        int vis = (rcount >= bui->stage_row - 1 && rcount <= bui->stage_row + 2);
+                        int vlo = 999999, vhi = -1;
+                        calc_home_row_vis_range(vis, rcount == bui->stage_row, bui->sx[rcount].v, bui->col[rcount], n, &vlo, &vhi);
+                        home_bind[home_bind_n++] = (typeof(home_bind[0])){ &bui->cv_rows[ci].vb, rcount, vlo, vhi, (rcount == bui->stage_row) ? bui->col[rcount] : -1, (rcount <= bui->stage_row + 1 && rcount >= bui->stage_row) ? 2 : 1 };
+                    }
+                    int has_actions = (n > 0) ? 1 : 0;
+                    hm.home_rows[rcount] = (HuiRowView){
+                        cat_titles[ci],
+                        (n > 0) ? bui->cv_rows[ci].vb.views : NULL,
+                        n,
+                        0,
+                        has_actions,
+                        has_actions,
+                        catalog_sort_short_label_ar(cr->sort),
+                        cr->loading || (!cr->loaded && n == 0)
+                    };
+                    home_row_views_w[rcount] = (n > 0) ? bui->cv_rows[ci].vb.views : NULL;
+                    rcount++;
+                }
+                hm.home_row_count = rcount;
+                if (rcount > 0) {
+                    int sr = bui->stage_row < 0 ? 0 : (bui->stage_row >= rcount ? rcount - 1 : bui->stage_row);
+                    int sc = bui->col[sr];
+                    if (sc >= 0 && sc < hm.home_rows[sr].count && home_row_views_w[sr] &&
+                        home_row_views_w[sr][sc].id && home_row_views_w[sr][sc].id[0]) {
+                        const char *st_ptr = NULL;
+                        int dur_v = 0;
+                        if (api_summary_lookup_locked(&g_data, home_row_views_w[sr][sc].id, &st_ptr, &dur_v)) {
+                            active_unfold_has_summary = 1;
+                            if (st_ptr && st_ptr[0]) {
+                                snprintf(active_unfold_story, sizeof(active_unfold_story), "%s", st_ptr);
+                                home_row_views_w[sr][sc].story = active_unfold_story;
+                                active_story_view = &home_row_views_w[sr][sc];
+                            }
+                            if (dur_v > 0) home_row_views_w[sr][sc].duration_min = dur_v;
+                        }
+                    }
+                }
             } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
                 int vis_row = (int)(col_scroll_y / 482.0f);
                 if (vis_row < 0) vis_row = 0;
@@ -2794,6 +3343,10 @@ int main(int argc, char *argv[]) {
                 grid_vhi = (vis_row + 4) * 5 - 1;
                 int n = sync_cached_view_locked(&cv_grid, &g_data.col_videos, cur_data_ver, cur_prog_gen, 0);
                 hm.grid_title = col_title; hm.grid_show_back = 1;
+                hm.grid_show_sort = (col_mode == COLLECTION_MODE_CATEGORY) ? 1 : 0;
+                hm.grid_sort_label = catalog_sort_short_label_ar(col_sort_mode);
+                hm.grid_zone = grid_zone;
+                hm.grid_hdr_col = grid_hdr_col;
                 hm.grid_items = cv_grid.vb.views; hm.grid_count = n;
                 hm.grid_loading = g_data.col_videos.loading;
                 hm.grid_has_more = g_data.col_videos.has_more;
@@ -2864,7 +3417,7 @@ int main(int argc, char *argv[]) {
             }
             pthread_mutex_unlock(&g_data.lock);
 
-            /* Tick Home clamping & tweens BEFORE binding posters to remove 1-frame lag */
+            /* Tick Unfold clamping & tweens BEFORE binding posters to remove 1-frame lag */
             if (active_screen == HUI_SCREEN_HOME) {
                 if (hm.home_row_count > 0) {
                     if (home_stage_row < 0) home_stage_row = 0;
@@ -2896,15 +3449,63 @@ int main(int argc, char *argv[]) {
                     hm.home_row_fc[ri] = home_fc[ri].v;
                     hm.home_row_scroll[ri] = home_sx[ri].v;
                 }
+            } else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                if (hm.home_row_count > 0) {
+                    if (bui->stage_row < 0) bui->stage_row = 0;
+                    if (bui->stage_row >= hm.home_row_count) bui->stage_row = hm.home_row_count - 1;
+                } else bui->stage_row = 0;
+                hm.home_stage_row = bui->stage_row;
+                hm.home_focus_row = bui->ptr_hold ? bui->ptr_row : bui->stage_row;
+                hm.home_ptr_hold = bui->ptr_hold; hm.home_ptr_row = bui->ptr_row; hm.home_ptr_col = bui->ptr_col;
+
+                float ty_tab = hui_home_target_scroll_y(&hm);
+                ui_tween_to(&bui->sy, ty_tab, UF_T_ROW, UI_EASE_EMPH);
+                anim_on |= ui_tween_tick(&bui->sy, dt);
+                hm.home_scroll_y = bui->sy.v;
+                ui_nudge_offset(&bui->nudge, &hm.home_nudge_x, &hm.home_nudge_y);
+
+                for (int ri = 0; ri < hm.home_row_count && ri < HUI_MAX_HOME_ROWS; ri++) {
+                    int rc = hm.home_rows[ri].count + (hm.home_rows[ri].has_more ? 1 : 0) + (hm.home_rows[ri].has_sort ? 1 : 0);
+                    if (bui->col[ri] < 0) bui->col[ri] = 0;
+                    if (rc > 0 && bui->col[ri] >= rc) bui->col[ri] = rc - 1;
+                    int is_stage = (ri == bui->stage_row);
+                    ui_tween_to(&bui->uk[ri], is_stage ? 1.0f : 0.0f, UF_T_ROW, UI_EASE_EMPH);
+                    ui_tween_to(&bui->fc[ri], (float)bui->col[ri], UF_T_COL, UI_EASE_EMPH);
+                    ui_tween_to(&bui->sx[ri], hui_unfold_target_row_scroll_x(bui->col[ri], rc, is_stage), UF_T_COL, UI_EASE_EMPH);
+                    anim_on |= ui_tween_tick(&bui->uk[ri], dt);
+                    anim_on |= ui_tween_tick(&bui->fc[ri], dt);
+                    anim_on |= ui_tween_tick(&bui->sx[ri], dt);
+                    hm.home_col[ri] = bui->col[ri];
+                    hm.home_row_uk[ri] = bui->uk[ri].v;
+                    hm.home_row_fc[ri] = bui->fc[ri].v;
+                    hm.home_row_scroll[ri] = bui->sx[ri].v;
+                }
+                if (sort_dd_open && sort_dd_context == 1 && hm.home_row_count > 0) {
+                    SDL_Rect live_a = hui_unfold_card_rect(&hm, bui->stage_row, bui->col[bui->stage_row]);
+                    if (live_a.w > 0 && live_a.h > 0) sort_dd_anchor = live_a;
+                }
             }
 
             /* Bind posters OUTSIDE g_data.lock using O(1) poster_cache hash table */
             poster_cache_next_frame();
             if (active_screen == HUI_SCREEN_HOME) {
                 for (int b = 0; b < home_bind_n; b++) {
+                    int ridx = home_bind[b].row_idx;
                     int vlo = home_bind[b].vlo, vhi = home_bind[b].vhi;
-                    calc_home_row_vis_range(b >= home_stage_row - 1 && b <= home_stage_row + 2,
-                                            b == home_stage_row, home_sx[b].v, home_col[b],
+                    calc_home_row_vis_range(ridx >= home_stage_row - 1 && ridx <= home_stage_row + 2,
+                                            ridx == home_stage_row, home_sx[ridx].v, home_col[ridx],
+                                            home_bind[b].vb->count, &vlo, &vhi);
+                    bind_viewbuf_posters(home_bind[b].vb, vlo, vhi,
+                                         home_bind[b].foc, home_bind[b].prio, now_ms);
+                }
+            } else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                for (int b = 0; b < home_bind_n; b++) {
+                    int ridx = home_bind[b].row_idx;
+                    int vlo = home_bind[b].vlo, vhi = home_bind[b].vhi;
+                    calc_home_row_vis_range(ridx >= bui->stage_row - 1 && ridx <= bui->stage_row + 2,
+                                            ridx == bui->stage_row, bui->sx[ridx].v, bui->col[ridx],
                                             home_bind[b].vb->count, &vlo, &vhi);
                     bind_viewbuf_posters(home_bind[b].vb, vlo, vhi,
                                          home_bind[b].foc, home_bind[b].prio, now_ms);
@@ -2931,7 +3532,6 @@ int main(int argc, char *argv[]) {
             float k22 = 1.0f - powf(0.78f, dt * 60.0f);
             float k24 = 1.0f - powf(0.76f, dt * 60.0f);
             if (active_screen == HUI_SCREEN_HOME) {
-
                 int amb_r = (home_ptr_hold && home_ptr_row >= 0 && home_ptr_row < hm.home_row_count) ? home_ptr_row : home_stage_row;
                 int amb_c = (home_ptr_hold && home_ptr_row >= 0 && home_ptr_row < hm.home_row_count)
                     ? home_ptr_col : ((amb_r >= 0 && amb_r < HUI_MAX_HOME_ROWS) ? home_col[amb_r] : 0);
@@ -2948,9 +3548,27 @@ int main(int argc, char *argv[]) {
                         }
                     }
                 }
+            } else if (active_screen == HUI_SCREEN_MOVIES || active_screen == HUI_SCREEN_SERIES) {
+                BrowseTabUi *bui = (active_screen == HUI_SCREEN_SERIES) ? &series_ui : &movies_ui;
+                int amb_r = (bui->ptr_hold && bui->ptr_row >= 0 && bui->ptr_row < hm.home_row_count) ? bui->ptr_row : bui->stage_row;
+                int amb_c = (bui->ptr_hold && bui->ptr_row >= 0 && bui->ptr_row < hm.home_row_count)
+                    ? bui->ptr_col : ((amb_r >= 0 && amb_r < MAX_BROWSE_CATS) ? bui->col[amb_r] : 0);
+                if (amb_r >= 0 && amb_r < hm.home_row_count && amb_c >= 0 && amb_c < hm.home_rows[amb_r].count && hm.home_rows[amb_r].items)
+                    target_accent = hm.home_rows[amb_r].items[amb_c].accent_rgb;
+
+                if (!active_unfold_has_summary && bui->stage_row >= 0 && bui->stage_row < hm.home_row_count) {
+                    int sc = bui->col[bui->stage_row];
+                    if (sc >= 0 && sc < hm.home_rows[bui->stage_row].count && hm.home_rows[bui->stage_row].items) {
+                        const HuiCardView *fcv = &hm.home_rows[bui->stage_row].items[sc];
+                        if (fcv->id && fcv->id[0] && strcmp(pending_summary_id, fcv->id) != 0) {
+                            snprintf(pending_summary_id, sizeof(pending_summary_id), "%s", fcv->id);
+                            pending_summary_at_ms = now_ms + 250;
+                        }
+                    }
+                }
             } else if (active_screen == HUI_SCREEN_COLLECTION_GRID) {
                 if (col_sel >= hm.grid_count && hm.grid_count > 0) col_sel = hm.grid_count - 1;
-                float ty = hui_browse_target_scroll_y(col_sel, 202);
+                float ty = (grid_zone == 0) ? hui_browse_target_scroll_y(col_sel, 202) : 0.0f;
                 if (fabsf(ty - col_scroll_y) >= 0.5f) { col_scroll_y += (ty - col_scroll_y) * k22; anim_on = 1; }
                 else col_scroll_y = ty;
                 hm.grid_sel_idx = col_sel; hm.grid_scroll_y = col_scroll_y;
@@ -2995,6 +3613,11 @@ int main(int argc, char *argv[]) {
             int tex_cnt_snap = 0;
             double tex_mb_snap = 0.0;
             poster_cache_get_stats(&tex_cnt_snap, &tex_mb_snap, NULL);
+
+            hm.sort_dd_open = sort_dd_open;
+            hm.sort_dd_sel = sort_dd_sel;
+            hm.sort_dd_active = sort_dd_active;
+            hm.sort_dd_anchor = sort_dd_anchor;
 
             hm.settings_sel = settings_sel;
             hm.sub_size_level = g_subs.font_size_level;
@@ -3044,10 +3667,13 @@ int main(int argc, char *argv[]) {
 
     cached_view_free(&cv_hero);
     cached_view_free(&cv_cw);
+    cached_view_free(&cv_newly);
     cached_view_free(&cv_grid);
     cached_view_free(&cv_search);
     cached_view_free(&cv_sd_recs);
     for (int gi = 0; gi < MAX_HOME_GROUPS; gi++) cached_view_free(&cv_groups[gi]);
+    browse_tab_ui_free(&movies_ui);
+    browse_tab_ui_free(&series_ui);
     viewbuf_free(&vb_franchises);
     viewbuf_free(&vb_sd_eps);
 
